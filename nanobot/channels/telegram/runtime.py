@@ -436,6 +436,7 @@ class _StreamBuf:
     draft_id: int | None = None
     last_edit: float = 0.0
     stream_id: str | None = None
+    reply_parameters: Any = None
 
 
 @dataclass
@@ -604,6 +605,7 @@ class TelegramChannel(BaseChannel):
         self._proxy = self.network.resolve_proxy(self.config.use_proxy)
         self._app: TelegramApplication | None = None
         self._typing_tasks: dict[str, asyncio.Task[None]] = {}
+        self._typing_thread_ids: dict[str, int] = {}
         self._media_group_buffers: dict[str, dict[str, Any]] = {}
         self._media_group_tasks: dict[str, asyncio.Task[None]] = {}
         self._message_threads: dict[tuple[str, int], int] = {}
@@ -1056,11 +1058,28 @@ class TelegramChannel(BaseChannel):
                 return False
             raise
 
+    def _stream_reply_parameters(
+        self, metadata: dict[str, Any] | None
+    ) -> ReplyParameters | None:
+        """Reply-to params for a streamed answer's first persisted message."""
+        if not self.config.reply_to_message or not metadata:
+            return None
+        raw_id = metadata.get("message_id")
+        if not raw_id:
+            return None
+        try:
+            return ReplyParameters(
+                message_id=int(raw_id), allow_sending_without_reply=True
+            )
+        except (TypeError, ValueError):
+            return None
+
     async def _try_send_stream_rich(
         self,
         chat_id: int,
         content: str,
         thread_kwargs: dict[str, int],
+        reply_params: ReplyParameters | None = None,
     ) -> bool:
         """Persist one completed rich stream chunk.
 
@@ -1075,6 +1094,11 @@ class TelegramChannel(BaseChannel):
             "rich_message": self._rich_message_payload(content),
             **thread_kwargs,
         }
+        if reply_params is not None:
+            payload["reply_parameters"] = {
+                "message_id": reply_params.message_id,
+                "allow_sending_without_reply": True,
+            }
         try:
             await app.bot.do_api_request(
                 "sendRichMessage",
@@ -1102,15 +1126,24 @@ class TelegramChannel(BaseChannel):
         thread_kwargs: dict[str, int],
     ) -> None:
         app = self._require_app()
+        # Consume once: only the first persisted message of a streamed
+        # answer is a quoted reply to the user's message.
+        reply_parameters = buf.reply_parameters
+        buf.reply_parameters = None
         chunks = _split_telegram_markdown_html_chunks(buf.text, TELEGRAM_HTML_MAX_LEN)
         for index, (markdown, _) in enumerate(chunks[:-1]):
-            await self._send_text(chat_id, markdown, thread_kwargs=thread_kwargs)
+            await self._send_text(
+                chat_id, markdown, reply_params=reply_parameters,
+                thread_kwargs=thread_kwargs,
+            )
+            reply_parameters = None
             buf.text = "\n".join(markdown for markdown, _ in chunks[index + 1:])
         tail = chunks[-1][0]
         sent = await self._call_with_retry(
             app.bot.send_message,
             chat_id=chat_id,
             text=_strip_md_block(tail),
+            reply_parameters=reply_parameters,
             **thread_kwargs,
         )
         buf.text = tail
@@ -1410,9 +1443,13 @@ class TelegramChannel(BaseChannel):
             if buf.draft_id is not None:
                 rich_chunks = _split_telegram_markdown(raw_text, TELEGRAM_RICH_MAX_LEN)
                 for index, rich_chunk in enumerate(rich_chunks):
+                    reply_params = buf.reply_parameters if index == 0 else None
                     if self._rich_streaming_enabled() and await self._try_send_stream_rich(
                         int_chat_id, rich_chunk, thread_kwargs,
+                        reply_params=reply_params,
                     ):
+                        if index == 0:
+                            buf.reply_parameters = None
                         buf.text = "\n".join(rich_chunks[index + 1:])
                         continue
                     legacy_chunks = [
@@ -1422,9 +1459,12 @@ class TelegramChannel(BaseChannel):
                     ]
                     for legacy_index, legacy_chunk in enumerate(legacy_chunks):
                         await self._send_text(
-                            int_chat_id, legacy_chunk, thread_kwargs=thread_kwargs,
+                            int_chat_id, legacy_chunk,
+                            reply_params=reply_params if legacy_index == 0 else None,
+                            thread_kwargs=thread_kwargs,
                         )
                         buf.text = "\n".join(legacy_chunks[legacy_index + 1:])
+                    buf.reply_parameters = None
                     break
                 self._stream_bufs.pop(chat_id, None)
                 return
@@ -1487,6 +1527,7 @@ class TelegramChannel(BaseChannel):
             and buf.stream_id != stream_id
         ):
             buf = _StreamBuf(stream_id=stream_id)
+            buf.reply_parameters = self._stream_reply_parameters(meta)
             self._stream_bufs[chat_id] = buf
         elif buf.stream_id is None:
             buf.stream_id = stream_id
@@ -1589,7 +1630,12 @@ class TelegramChannel(BaseChannel):
                 return
 
             for index, markdown in enumerate(chunks[:-1]):
-                if await self._try_send_stream_rich(chat_id, markdown, thread_kwargs):
+                if await self._try_send_stream_rich(
+                    chat_id, markdown, thread_kwargs,
+                    reply_params=buf.reply_parameters if index == 0 else None,
+                ):
+                    if index == 0:
+                        buf.reply_parameters = None
                     buf.text = "\n".join(chunks[index + 1:])
                     continue
                 buf.text = "\n".join(chunks[index:])
@@ -2051,7 +2097,7 @@ class TelegramChannel(BaseChannel):
                     "metadata": metadata,
                     "session_key": session_key,
                 }
-                self._start_typing(str_chat_id)
+                self._start_typing(str_chat_id, getattr(message, "message_thread_id", None))
                 await self._add_reaction(str_chat_id, message.message_id, self.config.react_emoji)
             buf = self._media_group_buffers[key]
             if content and content != "[empty message]":
@@ -2061,7 +2107,7 @@ class TelegramChannel(BaseChannel):
                 self._media_group_tasks[key] = asyncio.create_task(self._flush_media_group(key))
             return
 
-        self._start_typing(str_chat_id)
+        self._start_typing(str_chat_id, getattr(message, "message_thread_id", None))
         await self._add_reaction(str_chat_id, message.message_id, self.config.react_emoji)
 
         await self._handle_message(
@@ -2088,12 +2134,15 @@ class TelegramChannel(BaseChannel):
         finally:
             self._media_group_tasks.pop(key, None)
 
-    def _start_typing(self, chat_id: str) -> None:
+    def _start_typing(self, chat_id: str, message_thread_id: int | None = None) -> None:
         self._stop_typing(chat_id)
+        if message_thread_id is not None:
+            self._typing_thread_ids[chat_id] = int(message_thread_id)
         self._typing_tasks[chat_id] = asyncio.create_task(self._typing_loop(chat_id))
 
     def _stop_typing(self, chat_id: str) -> None:
         task = self._typing_tasks.pop(chat_id, None)
+        self._typing_thread_ids.pop(chat_id, None)
         if task and not task.done():
             task.cancel()
 
@@ -2125,7 +2174,11 @@ class TelegramChannel(BaseChannel):
         try:
             with suppress(asyncio.CancelledError):
                 while self._app:
-                    await self._app.bot.send_chat_action(chat_id=int(chat_id), action="typing")
+                    action_kwargs: dict[str, Any] = {"chat_id": int(chat_id), "action": "typing"}
+                    thread_id = self._typing_thread_ids.get(chat_id)
+                    if thread_id is not None:
+                        action_kwargs["message_thread_id"] = thread_id
+                    await self._app.bot.send_chat_action(**action_kwargs)
                     await asyncio.sleep(4)
         except Exception as e:
             self.logger.debug("Typing indicator stopped for {}: {}", chat_id, e)
@@ -2228,7 +2281,7 @@ class TelegramChannel(BaseChannel):
             with suppress(Exception):
                 await query_message.edit_reply_markup(reply_markup=None)
         self.logger.debug("Inline button tap from {}: {}", sender_id, button_label)
-        self._start_typing(str(chat_id))
+        self._start_typing(str(chat_id), getattr(query_message, "message_thread_id", None))
         await self._handle_message(
             sender_id=sender_id,
             chat_id=str(chat_id),
