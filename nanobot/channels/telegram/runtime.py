@@ -313,6 +313,23 @@ def _render_table_box(table_lines: list[str]) -> str:
     return '\n'.join(out)
 
 
+def _auto_topic_title(text: str) -> str:
+    """Short plain-text topic name derived from the first user message."""
+    stripped = (text or "").strip()
+    if stripped.startswith("/"):
+        return ""
+    stripped = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", stripped)
+    stripped = re.sub(r"https?://\S+", "", stripped)
+    for ch in "*`~#>":
+        stripped = stripped.replace(ch, "")
+    stripped = " ".join(stripped.replace("_", " ").split()).strip(" .!?:;-")
+    if len(stripped) < 3:
+        return ""
+    if len(stripped) > 48:
+        stripped = stripped[:48].rsplit(" ", 1)[0].strip(" .!?:;-") or stripped[:48]
+    return stripped
+
+
 def _markdown_to_telegram_html(text: str) -> str:
     if not text:
         return ""
@@ -606,6 +623,9 @@ class TelegramChannel(BaseChannel):
         self._app: TelegramApplication | None = None
         self._typing_tasks: dict[str, asyncio.Task[None]] = {}
         self._typing_thread_ids: dict[str, int] = {}
+        self._topic_creation_names: dict[tuple[str, int], str] = {}
+        self._topic_names: dict[tuple[str, int], str] = {}
+        self._auto_rename_done: set[tuple[str, int]] = set()
         self._media_group_buffers: dict[str, dict[str, Any]] = {}
         self._media_group_tasks: dict[str, asyncio.Task[None]] = {}
         self._message_threads: dict[tuple[str, int], int] = {}
@@ -2069,6 +2089,7 @@ class TelegramChannel(BaseChannel):
             await self._send_pairing_code_if_private(sender_id, message, user)
             return
         self._remember_thread_context(message)
+        self._record_forum_topic_state(message)
 
         if not await self._is_group_message_for_bot(message):
             return
@@ -2133,6 +2154,11 @@ class TelegramChannel(BaseChannel):
 
         self._start_typing(str_chat_id, getattr(message, "message_thread_id", None))
         await self._add_reaction(str_chat_id, message.message_id, self.config.react_emoji)
+        await self._maybe_auto_rename_topic(
+            str_chat_id,
+            getattr(message, "message_thread_id", None),
+            message.text or message.caption or "",
+        )
 
         await self._handle_message(
             sender_id=sender_id,
@@ -2157,6 +2183,59 @@ class TelegramChannel(BaseChannel):
             )
         finally:
             self._media_group_tasks.pop(key, None)
+
+    def _record_forum_topic_state(self, message: Any) -> None:
+        thread_id = getattr(message, "message_thread_id", None)
+        if thread_id is None:
+            return
+        key = (str(message.chat_id), int(thread_id))
+        created = getattr(message, "forum_topic_created", None)
+        if created is not None and getattr(created, "name", None):
+            self._topic_creation_names[key] = created.name
+            self._topic_names[key] = created.name
+            return
+        edited = getattr(message, "forum_topic_edited", None)
+        if edited is not None and getattr(edited, "name", None):
+            self._topic_names[key] = edited.name
+
+    async def _maybe_auto_rename_topic(
+        self, chat_id: str, thread_id: int | None, text: str,
+    ) -> None:
+        """Rename a freshly created topic from its first user message, once.
+
+        Only topics whose creation was observed by this process and whose
+        name has not been changed since are renamed, so manual renames and
+        pre-existing topics are never overwritten.
+        """
+        if thread_id is None:
+            return
+        key = (chat_id, int(thread_id))
+        if key in self._auto_rename_done:
+            return
+        creation_name = self._topic_creation_names.get(key)
+        if creation_name is None or self._topic_names.get(key) != creation_name:
+            return
+        title = _auto_topic_title(text)
+        if not title:
+            return
+        self._auto_rename_done.add(key)
+        try:
+            await self._require_app().bot.do_api_request(
+                "editForumTopic",
+                api_kwargs={
+                    "chat_id": int(chat_id),
+                    "message_thread_id": int(thread_id),
+                    "name": title,
+                },
+            )
+            self._topic_names[key] = title
+            self.logger.info(
+                "Auto-renamed forum topic {}:{} to {!r}", chat_id, thread_id, title,
+            )
+        except Exception as exc:
+            self.logger.warning(
+                "Auto-rename forum topic {}:{} failed: {}", chat_id, thread_id, exc,
+            )
 
     def _start_typing(self, chat_id: str, message_thread_id: int | None = None) -> None:
         self._stop_typing(chat_id)

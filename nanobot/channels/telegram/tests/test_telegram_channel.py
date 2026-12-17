@@ -26,6 +26,7 @@ from nanobot.channels.telegram.runtime import (
     TELEGRAM_RICH_MAX_LEN,
     TelegramChannel,
     TelegramConfig,
+    _auto_topic_title,
     _LivenessTrackedRequest,
     _markdown_to_telegram_html,
     _split_telegram_markdown,
@@ -2560,3 +2561,74 @@ async def test_compaction_notice_delivery_and_tracking() -> None:
         chat_id=999, message_id=101, text="Context compacted.",
     )
     assert channel._compaction_notices == {("999", "c2"): 202}
+
+
+def test_auto_topic_title_cases() -> None:
+    assert _auto_topic_title("**Deploy** the new build please") == "Deploy the new build please"
+    assert _auto_topic_title("[link](https://x.y) and https://example.com/path gone") == "link and gone"
+    assert _auto_topic_title("fix some_var_name bug") == "fix some var name bug"
+    assert _auto_topic_title("/start") == ""
+    assert _auto_topic_title("ab") == ""
+    assert _auto_topic_title("   ") == ""
+    long_title = _auto_topic_title("word " * 30)
+    assert len(long_title) <= 48
+    assert long_title.endswith("word")
+    assert _auto_topic_title("سلام دنیا این یک تست طولانی است") == "سلام دنیا این یک تست طولانی است"
+
+
+@pytest.mark.asyncio
+async def test_auto_rename_topic_once_after_creation() -> None:
+    channel = _make_channel()
+    channel._app.bot.do_api_request = AsyncMock(return_value=True)
+    channel._topic_creation_names[("123", 42)] = "New Topic"
+    channel._topic_names[("123", 42)] = "New Topic"
+
+    await channel._maybe_auto_rename_topic("123", 42, "**Deploy** the new build please")
+
+    channel._app.bot.do_api_request.assert_awaited_once()
+    call = channel._app.bot.do_api_request.call_args
+    assert call.args[0] == "editForumTopic"
+    assert call.kwargs["api_kwargs"] == {
+        "chat_id": 123,
+        "message_thread_id": 42,
+        "name": "Deploy the new build please",
+    }
+    assert channel._topic_names[("123", 42)] == "Deploy the new build please"
+
+    await channel._maybe_auto_rename_topic("123", 42, "another message entirely")
+    channel._app.bot.do_api_request.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_auto_rename_skips_unknown_and_manually_renamed_topics() -> None:
+    channel = _make_channel()
+    channel._app.bot.do_api_request = AsyncMock(return_value=True)
+
+    await channel._maybe_auto_rename_topic("123", 42, "hello world this is new")
+
+    channel._topic_creation_names[("123", 43)] = "Original Name"
+    channel._topic_names[("123", 43)] = "Renamed By User"
+    await channel._maybe_auto_rename_topic("123", 43, "hello world this is new")
+
+    channel._app.bot.do_api_request.assert_not_awaited()
+
+
+def test_record_forum_topic_state() -> None:
+    channel = _make_channel()
+    created = SimpleNamespace(
+        chat_id=-100123,
+        message_thread_id=42,
+        forum_topic_created=SimpleNamespace(name="New Topic"),
+    )
+    channel._record_forum_topic_state(created)
+    assert channel._topic_creation_names[("-100123", 42)] == "New Topic"
+    assert channel._topic_names[("-100123", 42)] == "New Topic"
+
+    edited = SimpleNamespace(
+        chat_id=-100123,
+        message_thread_id=42,
+        forum_topic_edited=SimpleNamespace(name="Manual Name"),
+    )
+    channel._record_forum_topic_state(edited)
+    assert channel._topic_names[("-100123", 42)] == "Manual Name"
+    assert channel._topic_creation_names[("-100123", 42)] == "New Topic"
