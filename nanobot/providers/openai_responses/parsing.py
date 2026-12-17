@@ -1,5 +1,3 @@
-"""Parse Responses API SSE streams and SDK response objects."""
-
 from __future__ import annotations
 
 import json
@@ -11,10 +9,7 @@ import httpx
 from loguru import logger
 
 from nanobot.providers.base import LLMResponse, LLMUsage, ToolCallRequest, parse_tool_arguments
-from nanobot.providers.openai_responses.state import (
-    REPLAYABLE_FINISH_REASONS,
-    attach_responses_state,
-)
+from nanobot.providers.openai_responses.state import attach_responses_state
 
 FINISH_REASON_MAP = {
     "completed": "stop",
@@ -60,12 +55,10 @@ class ResponsesStreamCapture:
 
 
 def _as_json_object(value: object) -> dict[str, Any] | None:
-    """Narrow untyped Responses API JSON payloads at the wire boundary."""
     return cast(dict[str, Any], value) if isinstance(value, dict) else None
 
 
 def _response_object(value: object) -> dict[str, Any] | None:
-    """Convert a Responses SDK model or JSON object to a dictionary."""
     object_value = _as_json_object(value)
     if object_value is not None:
         return object_value
@@ -81,7 +74,6 @@ def _response_object(value: object) -> dict[str, Any] | None:
 
 
 def _response_object_list(value: object) -> list[dict[str, Any]]:
-    """Normalize a Responses API array that may contain SDK model objects."""
     if not isinstance(value, list):
         return []
     return [
@@ -95,7 +87,6 @@ def _hosted_web_search_event(
     event: object,
     event_type: object,
 ) -> dict[str, Any] | None:
-    """Map the official web-search output item pair onto normal tool progress."""
     if event_type not in {"response.output_item.added", "response.output_item.done"}:
         return None
     event_object = _response_object(event) or {}
@@ -167,17 +158,11 @@ def map_finish_reason(status: str | None) -> str:
     return FINISH_REASON_MAP.get(status or "completed", "stop")
 
 
-def is_replayable_finish_reason(finish_reason: str) -> bool:
-    """Return whether a response can safely advance opaque conversation state."""
-    return finish_reason in REPLAYABLE_FINISH_REASONS
-
-
 def _response_finish_reason(
     response: object,
     *,
     fallback_status: str | None = None,
 ) -> str:
-    """Map terminal response details without treating content filtering as truncation."""
     response_object = _response_object(response) or {}
     status = response_object.get("status")
     terminal_status = status if isinstance(status, str) else fallback_status
@@ -215,12 +200,16 @@ def _usage_from_response_obj(response: object) -> LLMUsage | None:
     input_tokens = _usage_int(usage, "input_tokens") or 0
     output_tokens = _usage_int(usage, "output_tokens") or 0
     input_details = _response_object(usage.get("input_tokens_details"))
+    cache_read = _usage_int(input_details, "cached_tokens")
+    cache_write = _usage_int(input_details, "cache_write_tokens")
+    if (cache_read or 0) + (cache_write or 0) > input_tokens:
+        cache_read = cache_write = None
     return LLMUsage.reported(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         total_tokens=_usage_int(usage, "total_tokens"),
-        cache_read_tokens=_usage_int(input_details, "cached_tokens"),
-        cache_write_tokens=_usage_int(input_details, "cache_write_tokens"),
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
     )
 
 
@@ -249,7 +238,6 @@ def _refusal_event_key(
     item_id: object,
     content_index: object,
 ) -> tuple[str | None, int | None]:
-    """Identify one streamed refusal content part across delta/done events."""
     return (
         item_id if isinstance(item_id, str) else None,
         (
@@ -264,7 +252,6 @@ def _reasoning_summary_event_key(
     item_id: object,
     summary_index: object,
 ) -> tuple[str | None, int] | None:
-    """Identify one reasoning summary part across its text deltas."""
     if not isinstance(summary_index, int) or isinstance(summary_index, bool):
         return None
     return (
@@ -274,14 +261,12 @@ def _reasoning_summary_event_key(
 
 
 def _separate_reasoning_part(content: str | None, part: str) -> str:
-    """Separate summary parts only when the provider supplied no whitespace."""
     if content and not content[-1].isspace() and not part[0].isspace():
         return "\n" + part
     return part
 
 
 def _remaining_refusal_text(streamed_text: str, refusal_text: str) -> str:
-    """Return only text not already surfaced by refusal deltas."""
     if not streamed_text:
         return refusal_text
     if refusal_text.startswith(streamed_text):
@@ -290,7 +275,6 @@ def _remaining_refusal_text(streamed_text: str, refusal_text: str) -> str:
 
 
 def _extract_refusal_text_from_output(output: object) -> tuple[bool, str]:
-    """Extract refusal content from terminal Responses output items."""
     refusal_seen = False
     parts: list[str] = []
     for item in _response_object_list(output):
@@ -343,39 +327,6 @@ async def iter_sse(response: httpx.Response) -> AsyncGenerator[dict[str, Any], N
         event = _flush()
         if event is not None:
             yield event
-
-
-async def consume_sse(
-    response: httpx.Response,
-    on_content_delta: Callable[[str], Awaitable[None]] | None = None,
-    on_tool_call_delta: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
-) -> tuple[str, list[ToolCallRequest], str]:
-    """Consume a Responses API SSE stream into ``(content, tool_calls, finish_reason)``."""
-    content, tool_calls, finish_reason, _, _ = await consume_sse_with_reasoning(
-        response,
-        on_content_delta=on_content_delta,
-        on_tool_call_delta=on_tool_call_delta,
-    )
-    return content, tool_calls, finish_reason
-
-
-async def consume_sse_with_reasoning(
-    response: httpx.Response,
-    on_content_delta: Callable[[str], Awaitable[None]] | None = None,
-    on_tool_call_delta: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
-    on_reasoning_delta: Callable[[str], Awaitable[None]] | None = None,
-    on_response_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
-    capture: ResponsesStreamCapture | None = None,
-) -> tuple[str, list[ToolCallRequest], str, LLMUsage | None, str | None]:
-    """Consume a Responses API SSE stream, including reasoning text and summaries."""
-    return await consume_responses_events(
-        iter_sse(response),
-        on_content_delta=on_content_delta,
-        on_tool_call_delta=on_tool_call_delta,
-        on_reasoning_delta=on_reasoning_delta,
-        on_response_event=on_response_event,
-        capture=capture,
-    )
 
 
 async def consume_responses_events(
@@ -698,18 +649,3 @@ async def iter_sdk_events(stream: AsyncIterable[object]) -> AsyncGenerator[dict[
             if key in event:
                 event[key] = _response_object(event[key])
         yield event
-
-
-async def consume_sdk_stream(
-    stream: AsyncIterable[object],
-    on_content_delta: Callable[[str], Awaitable[None]] | None = None,
-    on_tool_call_delta: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
-    on_reasoning_delta: Callable[[str], Awaitable[None]] | None = None,
-    capture: ResponsesStreamCapture | None = None,
-) -> tuple[str, list[ToolCallRequest], str, LLMUsage | None, str | None]:
-    """Consume SDK events with the same protocol handler as SSE and WebSocket."""
-    return await consume_responses_events(
-        iter_sdk_events(stream), on_content_delta=on_content_delta,
-        on_tool_call_delta=on_tool_call_delta, on_reasoning_delta=on_reasoning_delta,
-        capture=capture,
-    )

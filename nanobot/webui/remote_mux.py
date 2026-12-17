@@ -1,5 +1,3 @@
-"""An owned OpenSSH master, never a user's shared control socket."""
-
 from __future__ import annotations
 
 import asyncio
@@ -9,7 +7,7 @@ from pathlib import Path
 
 
 class SSHMaster:
-    """One authenticated transport per pinned connection, reaped on pause."""
+    """One private authenticated transport per tunnel, reaped on pause."""
 
     def __init__(self, args: list[str], host: str) -> None:
         self.args = args
@@ -33,7 +31,7 @@ class SSHMaster:
                     await self.close()
                     return channel
                 self._error.clear()
-                args = [self.args[0], "-o", "ControlMaster=yes", "-o", f"ControlPath={path}",
+                args = [self.args[0], "-o", "ControlMaster=yes", "-S", path,
                         "-o", "ControlPersist=no", *self.args[1:], "-N", self.host]
                 spawn = asyncio.create_task(asyncio.create_subprocess_exec(
                     *args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,

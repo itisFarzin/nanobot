@@ -11,6 +11,7 @@ from nanobot.channels.manager import ChannelManager
 from nanobot.channels.registry import load_channel_plugin
 from nanobot.config.loader import load_config, save_config
 from nanobot.config.schema import Config
+from nanobot.webui.settings_contracts import WebUISettingsError
 from nanobot.webui.settings_system import (
     coerce_channel_value,
     pairing_payload,
@@ -57,6 +58,7 @@ def test_system_domain_owns_runtime_dto_and_agent_updates(tmp_path, monkeypatch)
     assert config.agents.defaults.timezone == "Asia/Shanghai"
     assert config.agents.defaults.timezone_mode == "manual"
     assert config.agents.defaults.tool_hint_max_length == 120
+    assert set(payload["runtime"]) == {"config_path", "workspace_path", "gateway_host", "gateway_port", "dream"}
     assert payload["runtime"]["config_path"] == str(tmp_path / "config.json")
     assert payload["version"] == {"current": "0.3.0", "commit": "a" * 40}
     assert payload["environment"] == {
@@ -81,6 +83,23 @@ def test_system_domain_validates_channel_field_values() -> None:
         "123": "open"
     }
     assert coerce_channel_value("token", None, "secret") == ""
+
+
+def test_telegram_language_can_be_set_and_cleared_but_not_saved_unsupported() -> None:
+    config = Config()
+
+    def save(language: str) -> None:
+        save_channel_config_values(
+            config, "telegram", {"channels.telegram.language": language},
+            load_channel_plugin=load_channel_plugin,
+        )
+
+    save("zh-TW")
+    with pytest.raises(WebUISettingsError, match="language"):
+        save("de")
+    assert config.channels.telegram["language"] == "zh-TW"
+    save("")
+    assert "language" not in config.channels.telegram
 
 
 def test_channel_secret_is_cleared_only_by_explicit_null() -> None:
@@ -115,7 +134,6 @@ def test_compaction_notice_webui_contract_and_config_round_trip(existing_key, tm
     })
     key = f"channels.{name}.showCompactionNotices"
     manager = ChannelManager.__new__(ChannelManager)
-    # The generic settings route must preserve false, true and a return to inheritance.
     for submitted, expected in [("false", False), ("true", True), ("", None), (None, None)]:
         save_channel_config_values(
             config, name, {key: submitted}, load_channel_plugin=load_channel_plugin,
@@ -129,7 +147,6 @@ def test_compaction_notice_webui_contract_and_config_round_trip(existing_key, tm
         assert instance.config.get("showCompactionNotices") is expected
         assert "show_compaction_notices" not in instance.config
         if expected is None:
-            # Inheritance is persisted as absence, also readable by older QQ versions.
             assert "showCompactionNotices" not in instance.config
         assert manager._resolve_bool_override(
             instance.config, "show_compaction_notices", True,

@@ -1,10 +1,9 @@
-"""Editing task instructions must not postpone or drop an existing occurrence."""
-
 import asyncio
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from agent.session_helpers import run_cron_job
 
 from nanobot.cron.service import CronService
 from nanobot.cron.types import CronJob, CronSchedule
@@ -49,13 +48,14 @@ async def test_metadata_edit_preserves_due_occurrence(tmp_path, monkeypatch, kin
     async def execute(job):
         calls.append((job.id, job.name, job.payload.message))
 
-    # A separate service consumes the persisted edit, as the gateway does.
     reader = CronService(store_path, on_job=execute)
     loaded = reader.get_job(job.id)
     assert loaded is not None
     assert loaded.state.next_run_at_ms == due_at
     await reader._on_timer()
+    await asyncio.gather(*reader._checks.values())
     await reader._on_timer()
+    assert not reader._checks
     assert calls == [(job.id, "Updated report", "Include the latest figures")]
 
     finished = reader.get_job(job.id)
@@ -105,30 +105,40 @@ async def test_reschedule_during_execution_preserves_new_occurrence(
         origin_chat_id="report",
         delete_after_run=delete_after_run,
     )
-    pending = asyncio.create_task(service.run_job(job.id))
+    pending = asyncio.create_task(run_cron_job(service, job.id))
+    entry = asyncio.create_task(entered.wait())
     try:
-        async with asyncio.timeout(2):
-            await entered.wait()
-            replacement = (
-                CronSchedule(kind="at", at_ms=now + 120_000)
-                if replacement_kind == "at"
-                else CronSchedule(kind="every", every_ms=120_000)
-            )
-            updated = service.update_job(job.id, schedule=replacement)
+        done, _ = await asyncio.wait((pending, entry), timeout=2, return_when=asyncio.FIRST_COMPLETED)
+        if pending in done:
+            pending.result()
+        assert entry in done, "job did not enter its callback"
+        assert not pending.done(), "job completed before its callback was released"
+
+        replacement = (
+            CronSchedule(kind="at", at_ms=now + 120_000)
+            if replacement_kind == "at"
+            else CronSchedule(kind="every", every_ms=120_000)
+        )
+        updated = service.update_job(job.id, schedule=replacement)
+        assert isinstance(updated, CronJob)
+        if roundtrip:
+            now += 5_000
+            replacement = original
+            updated = service.update_job(job.id, schedule=original)
             assert isinstance(updated, CronJob)
-            if roundtrip:
-                now += 5_000
-                replacement = original
-                updated = service.update_job(job.id, schedule=original)
-                assert isinstance(updated, CronJob)
-            next_run = updated.state.next_run_at_ms
-            assert next_run is not None
-            now += 10_000
-            release.set()
-            assert await pending
+        next_run = updated.state.next_run_at_ms
+        assert next_run is not None
+        now += 10_000
+        release.set()
+        # Bound asynchronous progress, not the total duration of durable writes.
+        done, _ = await asyncio.wait((pending,), timeout=2)
+        assert pending in done, "job did not finish after its callback was released"
+        assert pending.result()
     finally:
         release.set()
-        await asyncio.gather(pending, return_exceptions=True)
+        entry.cancel()
+        pending.cancel()
+        await asyncio.gather(entry, pending, return_exceptions=True)
 
     restored = CronService(service.store_path, on_job=execute)
     saved = restored.get_job(job.id)
@@ -141,4 +151,5 @@ async def test_reschedule_during_execution_preserves_new_occurrence(
 
     now = next_run
     await restored._on_timer()
+    await asyncio.gather(*restored._checks.values())
     assert calls == [job.id, job.id]

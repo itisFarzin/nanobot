@@ -1,4 +1,3 @@
-"""Runtime context for tool construction."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -10,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Callable, Protocol, runtime_checkable
 from nanobot.config.network import NetworkConfig
 
 if TYPE_CHECKING:
-    from nanobot.agent.subagent import SubagentManager
+    from nanobot.agent.subagent import SubagentService
     from nanobot.agent.tools.exec_session import ExecSessionManager
     from nanobot.agent.tools.file_state import FileStates
     from nanobot.agent.tools.runtime_control import RuntimeControl
@@ -20,7 +19,10 @@ if TYPE_CHECKING:
     from nanobot.providers.factory import ProviderSnapshot
     from nanobot.security.workspace_access import WorkspaceSandboxStatus, WorkspaceScope
     from nanobot.session.manager import SessionManager
+    from nanobot.triggers.local_store import LocalTriggerStore
     from nanobot.utils.llm_runtime import LLMRuntime
+
+BACKGROUND_CHECK_META = "_background_check"
 
 _CURRENT_REQUEST_CONTEXT: ContextVar["RequestContext | None"] = ContextVar(
     "nanobot_tool_request_context",
@@ -96,7 +98,6 @@ class ToolContext:
     workspace: str
     network: NetworkConfig = field(default_factory=NetworkConfig)
     bus: MessageBus | None = None
-    subagent_manager: SubagentManager | None = None
     cron_service: CronService | None = None
     exec_session_manager: ExecSessionManager | None = None
     sessions: SessionManager | None = None
@@ -106,3 +107,5 @@ class ToolContext:
     timezone: str = "UTC"
     workspace_sandbox: WorkspaceSandboxStatus | None = None
     runtime_control: RuntimeControl | None = None
+    local_trigger_store: LocalTriggerStore | None = None
+    subagent_service: SubagentService | None = None

@@ -1,10 +1,9 @@
-"""Inspect persisted cron executions through the agent tool."""
-
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
+from agent.session_helpers import run_cron_job
 
 from nanobot.agent.tools.cron import CronTool
 from nanobot.agent.tools.registry import ToolRegistry
@@ -28,7 +27,8 @@ def _job(service: CronService):
     )
 
 
-async def test_history_reads_recent_runs_without_changing_job(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("limit", [2, 2.0])
+async def test_history_reads_recent_runs_without_changing_job(tmp_path: Path, monkeypatch, limit) -> None:
     now = 1773673200000
     monkeypatch.setattr(cron_service, "_now_ms", lambda: now)
     outcomes = iter(["ok"] * 5 + ["error", "skipped"])
@@ -47,7 +47,7 @@ async def test_history_reads_recent_runs_without_changing_job(tmp_path: Path, mo
     service = CronService(path, on_job=run)
     job = _job(service)
     for _ in range(7):
-        await service.run_job(job.id, force=True)
+        await run_cron_job(service, job.id, force=True)
         now += 60_000
     service.enable_job(job.id, enabled=False)
     reloaded = CronService(path)
@@ -58,7 +58,7 @@ async def test_history_reads_recent_runs_without_changing_job(tmp_path: Path, mo
 
     default = await registry.execute("cron", {"action": "history", "job_id": job.id})
     assert len([line for line in default.splitlines() if line.startswith("- ")]) == 5
-    limited = await registry.execute("cron", {"action": "history", "job_id": job.id, "limit": 2})
+    limited = await registry.execute("cron", {"action": "history", "job_id": job.id, "limit": limit})
     assert "Report failed" in limited and "Chat busy" in limited
     assert "125ms" in limited and "America/Denver" in limited
     assert "ok" not in limited
@@ -89,9 +89,12 @@ async def test_history_reports_unknown_job(tmp_path: Path) -> None:
     assert "job missing not found" in result
 
 
-@pytest.mark.parametrize("limit", [0, 21])
-async def test_history_validates_limit(tmp_path: Path, limit: int) -> None:
+@pytest.mark.parametrize("limit, reason", [
+    (0, "is less than the minimum of 1"),
+    (21, "is greater than the maximum of 20"),
+])
+async def test_history_validates_limit(tmp_path: Path, limit: int, reason: str) -> None:
     result = await _registry(CronService(tmp_path / "jobs.json")).execute(
         "cron", {"action": "history", "job_id": "test", "limit": limit},
     )
-    assert "limit must be" in result
+    assert f"limit: {limit} {reason}" in result

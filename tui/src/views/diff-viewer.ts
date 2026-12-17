@@ -18,7 +18,6 @@ import { hideScrollbars } from "../rendering/scrollbox"
 export interface DiffViewerTheme {
   text: ColorInput
   muted: ColorInput
-  border: ColorInput
   accent: ColorInput
   success: ColorInput
   error: ColorInput
@@ -96,7 +95,6 @@ function stat(edit: FileEditEvent): string {
   return `+${added} -${deleted}`
 }
 
-/** Full-screen, read-only projection of file-edit events owned by the session. */
 export class DiffViewer {
   readonly root: BoxRenderable
   private readonly header: TextRenderable
@@ -189,7 +187,6 @@ export class DiffViewer {
     this.selected = Math.max(0, selectedKey
       ? this.items.findIndex((item) => item.key === selectedKey)
       : Math.min(this.selected, this.items.length - 1))
-    if (this.selected < 0) this.selected = 0
     this.render()
   }
 

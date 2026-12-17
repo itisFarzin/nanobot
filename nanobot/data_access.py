@@ -26,7 +26,7 @@ from nanobot.utils.atomic_file import atomic_write_lines, read_atomic_bytes
 _DATA_STORES = (
     "sessions", "webui", "media", "auth", "pairing.json", "cron", "delivery",
     "llm_usage.sqlite3", "llm_usage.sqlite3-wal", "llm_usage.sqlite3-shm",
-    "whatsapp-auth", "weixin", "matrix-store", "linear", "mochat", "cli-apps/installed.json",
+    "whatsapp-auth", "weixin", "matrix-store", "linear", "cli-apps/installed.json",
 )
 _WORKSPACE_STORES = (
     ".nanobot", "memory", "skills", "sessions", "cron", "triggers",
@@ -71,7 +71,6 @@ class _Reservation:
 
 
 def _reservation(path: Path) -> _Reservation | None:
-    """Read a bounded, atomically replaced reservation; corruption never means idle."""
     if path.is_symlink():
         raise ValueError("Invalid data maintenance reservation")
     try:

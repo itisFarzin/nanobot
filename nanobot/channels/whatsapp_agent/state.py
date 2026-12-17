@@ -37,26 +37,6 @@ def token_fingerprint(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest() if token else ""
 
 
-def local_state_present(section: Any) -> bool:
-    """Return whether the channel already has a durable poll cursor on disk."""
-    from nanobot.channels.contracts import channel_field_value
-
-    configured_dir = channel_field_value(section, "stateDir")
-    state_dir = (
-        Path(str(configured_dir)).expanduser()
-        if configured_dir
-        else default_state_dir()
-    )
-    try:
-        decoded = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return False
-    payload = _json_object(decoded)
-    if payload is None:
-        return False
-    return bool(str(payload.get("token_fingerprint") or "").strip())
-
-
 def default_state_dir() -> Path:
     """Return the default runtime directory owned by this channel."""
     from nanobot.config.paths import get_runtime_subdir
@@ -176,14 +156,12 @@ class WhatsAppAgentState:
 
 
 def _json_object(value: object) -> dict[str, Any] | None:
-    """Narrow decoded JSON to a string-keyed object."""
     if not isinstance(value, dict):
         return None
     return cast(dict[str, Any], value)
 
 
 def _string_map(value: object) -> dict[str, str]:
-    """Narrow a persisted JSON value to a flat string map."""
     if not isinstance(value, dict):
         return {}
     mapping = cast(dict[object, object], value)
@@ -206,6 +184,5 @@ def _optional_int(value: object) -> int | None:
 __all__ = [
     "WhatsAppAgentState",
     "default_state_dir",
-    "local_state_present",
     "token_fingerprint",
 ]

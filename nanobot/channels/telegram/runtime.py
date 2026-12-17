@@ -1,11 +1,10 @@
-"""Telegram channel implementation using python-telegram-bot."""
-
 from __future__ import annotations
 
 import asyncio
 import re
 import time
 import unicodedata
+from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import timedelta
@@ -15,7 +14,9 @@ from urllib.parse import urlparse
 
 from pydantic import Field, field_validator, model_validator
 from telegram import (
+    Bot,
     BotCommand,
+    ExternalReplyInfo,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
@@ -31,10 +32,14 @@ from telegram.request import BaseRequest, HTTPXRequest
 
 from nanobot.bus.delivery import ChannelNotReadyError, DeliveryRejectedError
 from nanobot.bus.events import OutboundMessage
-from nanobot.bus.outbound_events import ProgressEvent
+from nanobot.bus.outbound_events import ProgressEvent, TurnEndEvent
 from nanobot.bus.queue import MessageBus
+from nanobot.bus.runtime_events import TurnCompleted
 from nanobot.channels.base import BaseChannel
-from nanobot.command.builtin import build_help_text
+from nanobot.channels.telegram.manifest import BOT_LANGUAGES
+from nanobot.channels.telegram.topic_titles import generate_topic_title
+from nanobot.command.application import build_help_text
+from nanobot.command_copy import command_text, locale_code
 from nanobot.config.network import NetworkConfig
 from nanobot.config.paths import get_media_dir
 from nanobot.config_base import Base
@@ -53,10 +58,12 @@ TELEGRAM_HTML_MAX_LEN = 4096
 # counted conservatively here; Python's str length counts Unicode code points,
 # so multibyte text must not be split at an encoded-byte boundary.
 TELEGRAM_RICH_MAX_LEN = 32768
-TELEGRAM_REPLY_CONTEXT_MAX_LEN = TELEGRAM_MAX_MESSAGE_LEN  # Max length for reply context in user message
+TELEGRAM_REPLY_CONTEXT_MAX_LEN = TELEGRAM_MAX_MESSAGE_LEN
 TELEGRAM_RICH_DRAFT_MIN_INTERVAL = 0.75  # 40 draft updates per 30 seconds per chat
 # Bound for in-flight compaction notices in case a terminal phase never arrives.
 COMPACTION_NOTICES_MAX = 64
+_PENDING_HINTS_MAX = 256
+_PENDING_TOPICS_MAX = 256
 
 # python-telegram-bot exposes a six-parameter Application generic. Nanobot
 # doesn't customize its context/data/job-queue types, so keep that SDK boundary
@@ -70,8 +77,6 @@ POLL_STALE_SECONDS = 120.0
 POLL_WATCH_INTERVAL = 1.0
 RESTART_BACKOFF_INITIAL_SECONDS = 5.0
 RESTART_BACKOFF_MAX_SECONDS = 300.0
-# How long a send waits out a rebuild; short because ChannelManager dispatches
-# every channel from one serial loop.
 APP_RESTART_SEND_WAIT_SECONDS = 2.0
 
 
@@ -101,6 +106,29 @@ class _LivenessTrackedRequest(BaseRequest):
         return result
 
 
+def _rich_quote_text(value: str | list[Any] | dict[str, Any]) -> str:
+    match value:
+        case str():
+            return value
+        case list():
+            return "".join(map(_rich_quote_text, value))
+        case {"blocks": children} | {"items": children}:
+            return "\n".join(filter(None, map(_rich_quote_text, children)))
+        case {"text": text} | {"alternative_text": text} | {"expression": text} | {"caption": text}:
+            return _rich_quote_text(text)
+        case _:
+            return ""
+
+
+def _external_reply_source(reply: ExternalReplyInfo) -> str | None:
+    origin = reply.origin
+    chat = reply.chat or getattr(origin, "chat", None) or getattr(origin, "sender_chat", None)
+    if chat:
+        return chat.effective_name
+    user = getattr(origin, "sender_user", None)
+    return user.full_name if user else getattr(origin, "sender_user_name", None)
+
+
 _FENCE_OPEN_RE = re.compile(r'^[ \t]*(`{3,}|~{3,})(.*)$')
 _INLINE_FENCE_RE = re.compile(r'```(?:[^\n]*\n)?([\s\S]*?)```')
 
@@ -118,7 +146,6 @@ def _closes_code_fence(line: str, fence: str) -> bool:
 
 
 def _split_telegram_markdown(content: str, max_len: int) -> list[str]:
-    """Split raw Telegram Markdown without leaving fenced code blocks unbalanced."""
     if not content:
         return []
     content = content.lstrip()
@@ -225,17 +252,14 @@ def _split_telegram_markdown(content: str, max_len: int) -> list[str]:
 
 
 def _escape_telegram_html(text: str) -> str:
-    """Escape text for Telegram HTML parse mode."""
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _tool_hint_to_telegram_blockquote(text: str) -> str:
-    """Render tool hints as an expandable blockquote (collapsed by default)."""
     return f"<blockquote expandable>{_escape_telegram_html(text)}</blockquote>" if text else ""
 
 
 def _strip_md(s: str) -> str:
-    """Strip markdown inline formatting from text."""
     s = re.sub(r'\*\*(.+?)\*\*', r'\1', s)
     s = re.sub(r'__(.+?)__', r'\1', s)
     s = re.sub(r'~~(.+?)~~', r'\1', s)
@@ -273,35 +297,21 @@ def _replace_fenced_code(text: str, replace: Callable[[str], str]) -> str:
 
 
 def _strip_md_block(text: str) -> str:
-    """Strip block-level and inline markdown for readable plain-text preview.
-
-    Used during streaming mid-edits so users see clean text instead of raw
-    markdown syntax while the response is still being generated.
-    """
-    # Code blocks -> just the code
     text = _replace_fenced_code(text, lambda code: code)
-    # Headers -> plain text
     text = re.sub(r'^#{1,6}\s+(.+)$', r'\1', text, flags=re.MULTILINE)
-    # Blockquotes
     text = re.sub(r'^>\s*(.*)$', r'\1', text, flags=re.MULTILINE)
-    # Bold / italic / strikethrough
     text = re.sub(r'\*\*(.+?)\*\*', r'\1', text)
     text = re.sub(r'__(.+?)__', r'\1', text)
     text = re.sub(r'(?<![a-zA-Z0-9])_([^_]+)_(?![a-zA-Z0-9])', r'\1', text)
     text = re.sub(r'~~(.+?)~~', r'\1', text)
-    # Inline code
     text = re.sub(r'`([^`]+)`', r'\1', text)
-    # Links [text](url) -> text
     text = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', text)
-    # Bullet lists
     text = re.sub(r'^[-*]\s+', '• ', text, flags=re.MULTILINE)
-    # Numbered lists (normalize spacing)
     text = re.sub(r'^(\d+)\.\s+', r'\1. ', text, flags=re.MULTILINE)
     return text
 
 
 def _render_table_box(table_lines: list[str]) -> str:
-    """Convert markdown pipe-table to compact aligned text for <pre> display."""
 
     def dw(s: str) -> int:
         return sum(2 if unicodedata.east_asian_width(c) in ('W', 'F') else 1 for c in s)
@@ -333,13 +343,10 @@ def _render_table_box(table_lines: list[str]) -> str:
 
 
 def _markdown_to_telegram_html(text: str) -> str:
-    """
-    Convert markdown to Telegram-safe HTML.
-    """
     if not text:
         return ""
 
-    # 1. Extract and protect code blocks (preserve content from other processing)
+    # Keep code out of the Markdown substitutions below.
     code_blocks: list[str] = []
     def save_code_block(code: str) -> str:
         code_blocks.append(code)
@@ -347,7 +354,6 @@ def _markdown_to_telegram_html(text: str) -> str:
 
     text = _replace_fenced_code(text, save_code_block)
 
-    # 1.5. Convert markdown tables to box-drawing (reuse code_block placeholders)
     lines = text.split('\n')
     rebuilt: list[str] = []
     li = 0
@@ -368,7 +374,6 @@ def _markdown_to_telegram_html(text: str) -> str:
             li += 1
     text = '\n'.join(rebuilt)
 
-    # 2. Extract and protect inline code
     inline_codes: list[str] = []
     def save_inline_code(m: re.Match[str]) -> str:
         inline_codes.append(m.group(1))
@@ -376,18 +381,13 @@ def _markdown_to_telegram_html(text: str) -> str:
 
     text = re.sub(r'`([^`]+)`', save_inline_code, text)
 
-    # 3. Headers # Title -> <b>Title</b> (preserve visual hierarchy)
     text = re.sub(r'^#{1,6}\s+(.+)$', r'⟪B⟫\1⟪/B⟫', text, flags=re.MULTILINE)
 
-    # 4. Blockquotes > text -> just the text (before HTML escaping)
     text = re.sub(r'^>\s*(.*)$', r'\1', text, flags=re.MULTILINE)
 
-    # 5. Escape HTML special characters
     text = _escape_telegram_html(text)
 
-    # 6. Links [text](url) - must be before bold/italic to handle nested cases.
-    # Park the URL in a placeholder so later inline-formatting passes cannot
-    # rewrite it (e.g. ``__init__.py`` must not become ``<b>init</b>.py``).
+    # Format the link label, but not the URL: e.g. __init__.py must stay literal.
     link_urls: list[str] = []
     def save_link(m: re.Match[str]) -> str:
         link_urls.append(m.group(2).replace('"', "&quot;"))
@@ -395,39 +395,29 @@ def _markdown_to_telegram_html(text: str) -> str:
 
     text = re.sub(r'\[([^\]]+)\]\(([^)]+)\)', save_link, text)
 
-    # 7. Bold **text** or __text__
     text = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', text)
     text = re.sub(r'__(.+?)__', r'<b>\1</b>', text)
 
-    # 8. Italic _text_ (avoid matching inside words like some_var_name)
+    # Underscores inside identifiers such as some_var_name are not emphasis.
     text = re.sub(r'(?<![a-zA-Z0-9])_([^_]+)_(?![a-zA-Z0-9])', r'<i>\1</i>', text)
 
-    # 9. Strikethrough ~~text~~
     text = re.sub(r'~~(.+?)~~', r'<s>\1</s>', text)
 
-    # 10. Bullet lists - item -> • item
     text = re.sub(r'^[-*]\s+', '• ', text, flags=re.MULTILINE)
 
-    # 10.5. Numbered lists  1. item -> 1. item (keep number, normalize indent)
     text = re.sub(r'^(\d+)\.\s+', r'\1. ', text, flags=re.MULTILINE)
 
-    # 10.6. Restore link URLs protected in step 6
     for i, url in enumerate(link_urls):
         text = text.replace(f"\x00LK{i}\x00", url)
 
-    # 11. Restore inline code with HTML tags
     for i, code in enumerate(inline_codes):
-        # Escape HTML in code content
         escaped = _escape_telegram_html(code)
         text = text.replace(f"\x00IC{i}\x00", f"<code>{escaped}</code>")
 
-    # 12. Restore code blocks with HTML tags
     for i, code in enumerate(code_blocks):
-        # Escape HTML in code content
         escaped = _escape_telegram_html(code)
         text = text.replace(f"\x00CB{i}\x00", f"<pre><code>{escaped}</code></pre>")
 
-    # 13. Restore header bold markers inserted in step 3 before HTML escaping.
     text = text.replace('⟪B⟫', '<b>').replace('⟪/B⟫', '</b>')
 
     return text
@@ -436,7 +426,6 @@ def _markdown_to_telegram_html(text: str) -> str:
 def _split_telegram_markdown_html_chunks(
     content: str, max_html_len: int,
 ) -> list[tuple[str, str]]:
-    """Return raw Markdown and rendered HTML chunk pairs within Telegram's limit."""
     chunks: list[tuple[str, str]] = []
     pending = _split_telegram_markdown(content, TELEGRAM_MAX_MESSAGE_LEN)
     while pending:
@@ -460,13 +449,12 @@ def _split_telegram_markdown_html_chunks(
 
 
 def _split_telegram_markdown_html(content: str, max_html_len: int) -> list[str]:
-    """Split raw Telegram Markdown and return HTML chunks within Telegram's limit."""
     return [html for _, html in _split_telegram_markdown_html_chunks(content, max_html_len)]
 
 
 _SEND_MAX_RETRIES = 3
-_SEND_RETRY_BASE_DELAY = 0.5  # seconds, doubled each retry
-_STREAM_EDIT_INTERVAL_DEFAULT = 0.6  # min seconds between edit_message_text calls
+_SEND_RETRY_BASE_DELAY = 0.5
+_STREAM_EDIT_INTERVAL_DEFAULT = 0.6
 
 
 @dataclass
@@ -477,6 +465,12 @@ class _StreamBuf:
     draft_id: int | None = None
     last_edit: float = 0.0
     stream_id: str | None = None
+
+
+@dataclass
+class _HintBatch:
+    message_id: int | None
+    text: str
 
 
 @dataclass
@@ -493,6 +487,8 @@ class TelegramConfig(Base):
 
     enabled: bool = False
     token: str = ""
+    # Bot UI language (menus, /help, command replies). Empty follows each user's Telegram language.
+    language: str = ""
     mode: Literal["polling", "webhook"] = "polling"
     allow_from: list[str] = Field(default_factory=list)
     use_proxy: bool = False
@@ -502,10 +498,12 @@ class TelegramConfig(Base):
     connection_pool_size: int = 32
     pool_timeout: float = 5.0
     streaming: bool = True
-    # Enable inline keyboard buttons in Telegram messages.
     inline_keyboards: bool = False
     # Opt in to Bot API 10.1 sendRichMessage for richer markdown rendering.
     rich_messages: bool = False
+    coalesce_tool_hints: bool = True
+    auto_topic_title: bool = False
+    auto_topic_title_max_chars: int = Field(default=48, ge=1, le=128)
     stream_edit_interval: float = Field(default=_STREAM_EDIT_INTERVAL_DEFAULT, ge=0.1)
     webhook_url: str = ""
     webhook_listen_host: str = "127.0.0.1"
@@ -513,6 +511,20 @@ class TelegramConfig(Base):
     webhook_path: str = "/telegram"
     webhook_secret_token: str = ""
     webhook_max_connections: int = Field(default=4, ge=1, le=100)
+
+    @field_validator("language")
+    @classmethod
+    def normalize_language(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            return ""
+        # Client locales are best-effort, but a typo in an explicit script must not change it.
+        code = locale_code(value)
+        if code not in BOT_LANGUAGES or not re.fullmatch(
+            r"(?:[a-z]{2}|zh[-_]Han[st])(?:[-_](?:[a-z]{2}|[0-9]{3}))?", value, re.I,
+        ):
+            raise ValueError(f"language must be one of: {', '.join(BOT_LANGUAGES)}")
+        return code
 
     @field_validator("webhook_path")
     @classmethod
@@ -543,20 +555,35 @@ class TelegramConfig(Base):
         return self
 
 
+# Telegram exposes bot commands without "-", so each canonical command also
+# has an underscore spelling that stays tappable in chat.
 _TELEGRAM_COMMAND_ALIASES = {
     "/dream_log": "/dream-log",
     "/dream_restore": "/dream-restore",
     "/dream_prompt": "/dream-prompt",
-    "/evaluator_prompt": "/evaluator-prompt",
 }
+# Canonical spelling -> underscore spelling, for adapting control-reply text.
+_TELEGRAM_DISPLAY_NAMES = {
+    canonical: alias for alias, canonical in _TELEGRAM_COMMAND_ALIASES.items()
+}
+
+
+def _command_alternation(commands: Iterable[str]) -> str:
+    """Regex alternation of command spellings, without the leading slash."""
+    return "|".join(re.escape(command.removeprefix("/")) for command in commands)
+
+
 _TELEGRAM_DISPLAY_COMMAND_RE = re.compile(
-    r"(?<![\w/.-])/(?:dream-log|dream-restore|dream-prompt|evaluator-prompt)(?![\w/.-])"
+    rf"(?<![\w/.-])/(?:{_command_alternation(_TELEGRAM_COMMAND_ALIASES.values())})"
+    rf"(?![\w/.-])"
+)
+# Inline code is not tappable as a Telegram command.
+_TELEGRAM_INLINE_ALIAS_RE = re.compile(
+    rf"`(/(?:{_command_alternation(_TELEGRAM_COMMAND_ALIASES)})(?: [^`\n]*)?)`"
 )
 
 
 def _telegram_command_text(text: str) -> str:
-    """Render command references for Telegram without changing fenced code or diffs."""
-    display_names = {value: key for key, value in _TELEGRAM_COMMAND_ALIASES.items()}
     lines: list[str] = []
     fence: str | None = None
     for line in text.splitlines(keepends=True):
@@ -567,13 +594,10 @@ def _telegram_command_text(text: str) -> str:
         elif stripped.startswith(("```", "~~~")):
             fence = stripped[:3]
         else:
-            line = _TELEGRAM_DISPLAY_COMMAND_RE.sub(lambda match: display_names[match[0]], line)
-            # Inline code is not tappable as a Telegram command.
-            line = re.sub(
-                r"`(/(?:dream_log|dream_restore|dream_prompt|evaluator_prompt)(?: [^`\n]*)?)`",
-                r"\1",
-                line,
+            line = _TELEGRAM_DISPLAY_COMMAND_RE.sub(
+                lambda match: _TELEGRAM_DISPLAY_NAMES[match[0]], line,
             )
+            line = _TELEGRAM_INLINE_ALIAS_RE.sub(r"\1", line)
         lines.append(line)
     return "".join(lines)
 
@@ -590,34 +614,24 @@ class TelegramChannel(BaseChannel):
     display_name = "Telegram"
     uses_shared_proxy = True
 
-    # Commands registered with Telegram's command menu
-    BOT_COMMANDS: list[BotCommand] = [
-        BotCommand("start", "Start the bot"),
-        BotCommand("new", "Start a new conversation"),
-        BotCommand("compact", "Compact this chat's context"),
-        BotCommand("stop", "Stop the current task"),
-        BotCommand("restart", "Restart the bot"),
-        BotCommand("status", "Show bot status"),
-        BotCommand("history", "Show recent conversation messages"),
-        BotCommand("goal", "Start a sustained objective (long-running task)"),
-        BotCommand("trigger", "Create a named local trigger"),
-        BotCommand("pairing", "Manage DM pairing (approve/deny/list)"),
-        BotCommand("model", "Switch runtime model preset"),
-        BotCommand("skill", "List enabled skills"),
-        BotCommand("dream", "Run Dream memory consolidation now"),
-        BotCommand("dream_log", "Show the latest Dream memory change"),
-        BotCommand("dream_restore", "Restore Dream memory to an earlier version"),
-        BotCommand("dream_prompt", "Tell Dream how to organize memory"),
-        BotCommand("evaluator_prompt", "Customize the heartbeat evaluator prompt"),
-        BotCommand("help", "Show available commands"),
-    ]
+    _MENU_COMMANDS = (
+        "start", "new", "compact", "stop", "restart", "status", "goal", "cancel_goal",
+        "trigger", "pairing", "model", "skill", "dream", "dream-log", "dream-restore",
+        "dream-prompt", "help",
+    )
 
     # Regex for slash commands routed to AgentLoop via ``_forward_command``.
     # Telegram-safe aliases are normalized before reaching the core router.
     # Canonical hyphenated commands stay on a separate handler (below).
     TELEGRAM_BUS_SLASH_COMMAND_RE = re.compile(
-        r"^/(?:new|compact|stop|restart|status|dream|history|goal|trigger|pairing|model|skill"
-        r"|dream_log|dream_restore|dream_prompt|evaluator_prompt|evaluator-prompt)(?:@\w+)?(?:\s+[\s\S]*)?$"
+        rf"^/(?:new|compact|stop|restart|status|dream|goal|cancel_goal|trigger|pairing|model|skill"
+        rf"|{_command_alternation(_TELEGRAM_COMMAND_ALIASES)})(?:@\w+)?(?:\s+[\s\S]*)?$"
+    )
+    # Canonical spellings that need their own handler because Telegram tracks
+    # the command entity by its first token.
+    TELEGRAM_DEDICATED_COMMAND_RE = re.compile(
+        rf"^/(?:{_command_alternation(_TELEGRAM_COMMAND_ALIASES.values())})"
+        rf"(?:@\w+)?(?:\s+[\s\S]*)?$"
     )
 
     @classmethod
@@ -633,20 +647,24 @@ class TelegramChannel(BaseChannel):
         self.config: TelegramConfig = config
         self._proxy = self.network.resolve_proxy(self.config.use_proxy)
         self._app: TelegramApplication | None = None
-        self._typing_tasks: dict[str, asyncio.Task[None]] = {}  # chat_id -> typing loop task
+        self._typing_tasks: dict[str, asyncio.Task[None]] = {}
         self._media_group_buffers: dict[str, dict[str, Any]] = {}
         self._media_group_tasks: dict[str, asyncio.Task[None]] = {}
         self._message_threads: dict[tuple[str, int], int] = {}
         self._bot_user_id: int | None = None
         self._bot_username: str | None = None
-        self._stream_bufs: dict[str, _StreamBuf] = {}  # chat_id -> streaming state
-        self._compaction_notices: dict[tuple[str, str], int] = {}  # (chat_id, compaction_id) -> message_id
+        self._stream_bufs: dict[str, _StreamBuf] = {}
+        self._pending_tool_hints: dict[tuple[int, int | None], _HintBatch] = {}
+        self._pending_topics: dict[tuple[str, int], tuple[int, str] | None] = {}
+        self._title_tasks: dict[tuple[str, int], asyncio.Task[None]] = {}
+        self._compaction_notices: dict[tuple[str, str], int] = {}
         self._inbound_buffers: dict[str, list[_QueuedTelegramUpdate]] = {}
         self._inbound_workers: dict[str, asyncio.Task[None]] = {}
         self._rich_send_disabled: bool = False  # Latch off if Bot API < 10.1
         self._last_poll_ok: float = 0.0  # monotonic time of last getUpdates round trip
         self._app_ready = asyncio.Event()  # cleared while the app is being rebuilt
         self._teardown_lock = asyncio.Lock()
+        self._menu_task: asyncio.Task[None] | None = None
 
     def _require_app(self) -> TelegramApplication:
         if self._app is None:
@@ -691,6 +709,13 @@ class TelegramChannel(BaseChannel):
         redirect_lib_logging("httpx", level="WARNING")
 
         self._running = True
+        unsubscribe = self.bus.subscribe(self._on_turn_completed, TurnCompleted)
+        try:
+            await self._run_app()
+        finally:
+            unsubscribe()
+
+    async def _run_app(self) -> None:
         backoff = RESTART_BACKOFF_INITIAL_SECONDS
         while self._running:
             try:
@@ -738,7 +763,6 @@ class TelegramChannel(BaseChannel):
             await self._teardown_app()
 
     async def _start_app(self) -> None:
-        """Build, initialize and start the Telegram application."""
         proxy = self._proxy
 
         # Separate pools so long-polling (getUpdates) never starves outbound sends.
@@ -775,15 +799,18 @@ class TelegramChannel(BaseChannel):
         )
         self._app.add_handler(
             MessageHandler(
-                filters.Regex(
-                    r"^/(?:dream-log|dream-restore|dream-prompt)(?:@\w+)?(?:\s+[\s\S]*)?$"
-                ),
+                filters.Regex(TelegramChannel.TELEGRAM_DEDICATED_COMMAND_RE),
                 self._forward_command,
             )
         )
         self._app.add_handler(MessageHandler(filters.Regex(r"^/help(?:@\w+)?$"), self._on_help))
+        if self.config.auto_topic_title:
+            self._app.add_handler(MessageHandler(
+                filters.StatusUpdate.FORUM_TOPIC_CREATED | filters.StatusUpdate.FORUM_TOPIC_EDITED
+                | filters.StatusUpdate.FORUM_TOPIC_CLOSED,
+                self._on_topic_update,
+            ))
 
-        # Add message handler for text, photos, video, voice, documents, and locations
         self._app.add_handler(
             MessageHandler(
                 (filters.TEXT | filters.PHOTO | filters.VIDEO | filters.VIDEO_NOTE
@@ -794,7 +821,6 @@ class TelegramChannel(BaseChannel):
             )
         )
 
-        # Conditionally register inline keyboard callback handler
         if self.config.inline_keyboards:
             self._app.add_handler(CallbackQueryHandler(self._on_callback_query))
             allowed_updates = ["message", "callback_query"]
@@ -807,21 +833,14 @@ class TelegramChannel(BaseChannel):
         else:
             self.logger.info("Starting bot (polling mode)...")
 
-        # Initialize and start receiving updates
         await self._app.initialize()
         await self._app.start()
 
-        # Get bot info and register command menu
-        bot_info = await self._app.bot.get_me()
+        bot = self._app.bot
+        bot_info = await bot.get_me()
         self._bot_user_id = getattr(bot_info, "id", None)
         self._bot_username = getattr(bot_info, "username", None)
         self.logger.info("bot @{} connected", bot_info.username)
-
-        try:
-            await self._app.bot.set_my_commands(self.BOT_COMMANDS)
-            self.logger.debug("bot commands registered")
-        except Exception as e:
-            self.logger.warning("Failed to register bot commands: {}", e)
 
         if self.config.mode == "webhook":
             # ``url_path`` is the local HTTP route. ``webhook_url`` is the
@@ -840,11 +859,38 @@ class TelegramChannel(BaseChannel):
             self._last_poll_ok = time.monotonic()
             await cast(Any, self._app.updater).start_polling(
                 allowed_updates=allowed_updates,
-                drop_pending_updates=False,  # Process pending messages on startup
+                drop_pending_updates=False,
                 error_callback=self._on_polling_error,
             )
 
         self._app_ready.set()
+        self._menu_task = asyncio.create_task(self._register_command_menus(bot))
+
+    async def _register_command_menus(self, bot: Bot) -> None:
+        # setMyCommands accepts two-letter codes, unlike User.language_code. Chinese
+        # has one menu slot, so show both scripts when their descriptions differ.
+        languages: dict[str, list[str]] = {}
+        for locale in BOT_LANGUAGES:
+            languages.setdefault(locale.split("-")[0], []).append(locale)
+        for language, locales in languages.items():
+            # Overwrite existing per-language menus too, not just Telegram's default.
+            if self.config.language:
+                locales = [self.config.language]
+            commands: list[BotCommand] = []
+            for name in self._MENU_COMMANDS:
+                key = "native.startDescription" if name == "start" else f"palette.{name}.description"
+                description = " / ".join(dict.fromkeys(command_text(key, locale) for locale in locales))
+                commands.append(BotCommand(name.replace("-", "_"), description))
+            try:
+                # Use the English slot as the default for clients without a matching menu.
+                await self._call_with_retry(
+                    bot.set_my_commands, commands, language_code=None if language == "en" else language,
+                )
+            except RetryAfter as e:
+                self.logger.warning("Command menu registration rate limited: {}", self._format_telegram_error(e))
+                return
+            except Exception as e:
+                self.logger.warning("Could not register {} menu: {}", language, self._format_telegram_error(e))
 
     @staticmethod
     def _is_transient_startup_error(exc: Exception) -> bool:
@@ -879,7 +925,6 @@ class TelegramChannel(BaseChannel):
         self._last_poll_ok = time.monotonic()
 
     async def _watch_polling(self) -> bool:
-        """Idle until stop(); in polling mode, return True when getUpdates goes stale."""
         watch = self.config.mode != "webhook"
         while self._running:
             await asyncio.sleep(POLL_WATCH_INTERVAL)
@@ -888,16 +933,19 @@ class TelegramChannel(BaseChannel):
         return False
 
     async def _idle(self, seconds: float) -> None:
-        """Sleep in short steps so stop() stays responsive."""
         deadline = time.monotonic() + seconds
         while self._running and time.monotonic() < deadline:
             await asyncio.sleep(POLL_WATCH_INTERVAL)
 
     async def _teardown_app(self) -> None:
-        """Shut down the application, tolerating partially started state."""
         async with self._teardown_lock:
             app, self._app = self._app, None
             self._app_ready.clear()
+            if self._menu_task is not None:
+                self._menu_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self._menu_task
+                self._menu_task = None
             if not app:
                 return
             for step in (cast(Any, app.updater).stop, app.stop, app.shutdown):
@@ -916,7 +964,6 @@ class TelegramChannel(BaseChannel):
         """Stop the Telegram bot."""
         self._running = False
 
-        # Cancel all typing indicators
         for chat_id in list(self._typing_tasks):
             self._stop_typing(chat_id)
 
@@ -924,6 +971,14 @@ class TelegramChannel(BaseChannel):
             task.cancel()
         self._media_group_tasks.clear()
         self._media_group_buffers.clear()
+        self._pending_tool_hints.clear()
+        self._pending_topics.clear()
+        title_tasks = list(self._title_tasks.values())
+        for task in title_tasks:
+            task.cancel()
+        if title_tasks:
+            await asyncio.gather(*title_tasks, return_exceptions=True)
+        self._title_tasks.clear()
 
         for task in self._inbound_workers.values():
             task.cancel()
@@ -989,8 +1044,9 @@ class TelegramChannel(BaseChannel):
         reply_params: ReplyParameters | dict[str, int | bool] | None = None,
         thread_kwargs: dict[str, int] | None = None,
         reply_markup: InlineKeyboardMarkup | None = None,
+        *,
+        silent: bool = False,
     ) -> bool:
-        """Attempt sendRichMessage (Bot API 10.1). Returns True on success."""
         if not self._app:
             return False
 
@@ -998,6 +1054,8 @@ class TelegramChannel(BaseChannel):
             "chat_id": chat_id,
             "rich_message": self._rich_message_payload(content),
         }
+        if silent:
+            payload["disable_notification"] = True
         if reply_params is not None:
             # sendRichMessage uses reply_parameters (object), not reply_to_message_id.
             if hasattr(reply_params, "message_id"):
@@ -1050,7 +1108,6 @@ class TelegramChannel(BaseChannel):
         content: str,
         thread_kwargs: dict[str, int],
     ) -> bool:
-        """Create or update the ephemeral rich preview for a private chat."""
         app = self._require_app()
         payload: dict[str, Any] = {
             "chat_id": chat_id,
@@ -1119,7 +1176,6 @@ class TelegramChannel(BaseChannel):
         buf: "_StreamBuf",
         thread_kwargs: dict[str, int],
     ) -> None:
-        """Replace a rejected rich draft with an editable plain-text tail."""
         app = self._require_app()
         chunks = _split_telegram_markdown_html_chunks(buf.text, TELEGRAM_HTML_MAX_LEN)
         for index, (markdown, _) in enumerate(chunks[:-1]):
@@ -1141,6 +1197,42 @@ class TelegramChannel(BaseChannel):
         # only before submission; otherwise it may duplicate a successful prefix.
         return isinstance(error, ChannelNotReadyError)
 
+    async def _flush_tool_hints(self, key: tuple[int, int | None]) -> None:
+        batch = self._pending_tool_hints.pop(key, None)
+        if batch is None:
+            return
+        chat_id, thread_id = key
+        reply = None
+        if self.config.reply_to_message and batch.message_id:
+            reply = ReplyParameters(message_id=batch.message_id, allow_sending_without_reply=True)
+        try:
+            await self._send_text(
+                chat_id, batch.text, reply, {"message_thread_id": thread_id} if thread_id is not None else {},
+                render_as_blockquote=True, silent=True,
+            )
+        except Exception as exc:
+            # Failure of an optional hint must never suppress the answer that flushed it.
+            self.logger.warning("Failed to send Telegram tool hints ({})", type(exc).__name__)
+
+    async def _buffer_tool_hint(self, key: tuple[int, int | None], message_id: int | None, text: str) -> None:
+        pending = self._pending_tool_hints
+        if key in pending and pending[key].message_id != message_id:
+            await self._flush_tool_hints(key)
+        if key not in pending and len(pending) >= _PENDING_HINTS_MAX:
+            pending.pop(next(iter(pending)))
+        if previous := pending.pop(key, None):
+            text = f"{previous.text}\n{text}"
+        # Split raw text before escaping so every part has a complete blockquote and entities.
+        while len(text) > TELEGRAM_HTML_MAX_LEN:
+            cut = text.rfind("\n", 0, TELEGRAM_HTML_MAX_LEN + 1)
+            if cut <= 0:
+                cut = TELEGRAM_HTML_MAX_LEN
+            pending[key] = _HintBatch(message_id, text[:cut])
+            await self._flush_tool_hints(key)
+            text = text[cut:].removeprefix("\n")
+        if text.strip():
+            pending[key] = _HintBatch(message_id, text)
+
     async def send(self, msg: OutboundMessage) -> None:
         """Send a message through Telegram."""
         if isinstance(msg.event, ContextCompactionEvent) and not (
@@ -1153,24 +1245,35 @@ class TelegramChannel(BaseChannel):
 
         progress_event = msg.event if isinstance(msg.event, ProgressEvent) else None
 
-        # Only stop typing indicator and remove reaction for final responses
-        if progress_event is None:
+        reply_to_message_id = None
+        if raw_id := msg.metadata.get("message_id"):
+            with suppress(ValueError):
+                reply_to_message_id = int(raw_id)
+        if progress_event is None and not isinstance(msg.event, TurnEndEvent):
             self._stop_typing(msg.chat_id)
-            if reply_to_message_id := msg.metadata.get("message_id"):
-                with suppress(ValueError):
-                    await self._remove_reaction(msg.chat_id, int(reply_to_message_id))
+            if reply_to_message_id is not None:
+                await self._remove_reaction(msg.chat_id, reply_to_message_id)
 
         try:
             chat_id = int(msg.chat_id)
         except ValueError:
             raise DeliveryRejectedError("Invalid Telegram chat_id") from None
-        reply_to_message_id = msg.metadata.get("message_id")
         message_thread_id = msg.metadata.get("message_thread_id")
         if message_thread_id is None and reply_to_message_id is not None:
             message_thread_id = self._message_threads.get((msg.chat_id, reply_to_message_id))
         thread_kwargs: dict[str, int] = {}
         if message_thread_id is not None:
             thread_kwargs["message_thread_id"] = message_thread_id
+
+        hint_key = (chat_id, message_thread_id)
+        if progress_event and progress_event.tool_hint and self.config.coalesce_tool_hints and not msg.media:
+            if msg.content.strip() and msg.content != "[empty message]":
+                await self._buffer_tool_hint(hint_key, reply_to_message_id, msg.content)
+            return
+        if not progress_event or msg.media or msg.content.strip():
+            await self._flush_tool_hints(hint_key)
+        if isinstance(msg.event, TurnEndEvent):
+            return
 
         reply_params = None
         if self.config.reply_to_message:
@@ -1188,7 +1291,6 @@ class TelegramChannel(BaseChannel):
             )
             return
 
-        # Send media files
         for media_path in (msg.media or []):
             try:
                 media_type = self._get_media_type(media_path)
@@ -1205,6 +1307,8 @@ class TelegramChannel(BaseChannel):
                     "audio": "audio",
                 }.get(media_type, "document")
                 extra: dict[str, Any] = {}
+                if progress_event:
+                    extra["disable_notification"] = True
                 if media_type == "video":
                     extra["supports_streaming"] = True
 
@@ -1240,11 +1344,11 @@ class TelegramChannel(BaseChannel):
                 await app.bot.send_message(
                     chat_id=chat_id,
                     text=f"[Failed to send: {filename}]",
+                    **({"disable_notification": True} if progress_event else {}),
                     reply_parameters=reply_params,
                     **thread_kwargs,
                 )
 
-        # Send text content
         if msg.content and msg.content != "[empty message]":
             render_as_blockquote = bool(progress_event and progress_event.tool_hint)
             buttons = cast(list[list[str]], getattr(msg, "buttons", None) or [])
@@ -1252,7 +1356,6 @@ class TelegramChannel(BaseChannel):
             text = msg.content
             if msg.metadata.get("render_as") == "text":
                 text = _telegram_command_text(text)
-            # Fallback: no native keyboard → splice labels into the message so the choices survive.
             if buttons and reply_markup is None:
                 text = f"{text}\n\n{self._buttons_as_text(buttons)}"
 
@@ -1265,7 +1368,7 @@ class TelegramChannel(BaseChannel):
                 and not getattr(self, "_rich_send_disabled", False)
             ):
                 rich_ok = await self._try_send_rich(
-                    chat_id, text, reply_params, thread_kwargs, reply_markup,
+                    chat_id, text, reply_params, thread_kwargs, reply_markup, silent=progress_event is not None,
                 )
                 if rich_ok:
                     return
@@ -1276,6 +1379,7 @@ class TelegramChannel(BaseChannel):
                 await self._send_text(
                     chat_id, chunk, reply_params, thread_kwargs,
                     render_as_blockquote=render_as_blockquote,
+                    silent=progress_event is not None,
                     reply_markup=reply_markup if is_last else None,
                 )
 
@@ -1285,7 +1389,6 @@ class TelegramChannel(BaseChannel):
         *args: Any,
         **kwargs: Any,
     ) -> _T:
-        """Call an async Telegram API function with retry on pool/network timeout and RetryAfter."""
         for attempt in range(1, _SEND_MAX_RETRIES + 1):
             try:
                 return await fn(*args, **kwargs)
@@ -1322,9 +1425,13 @@ class TelegramChannel(BaseChannel):
         thread_kwargs: dict[str, int] | None = None,
         render_as_blockquote: bool = False,
         reply_markup: InlineKeyboardMarkup | None = None,
+        *,
+        silent: bool = False,
     ) -> None:
-        """Send a plain text message with HTML fallback."""
         app = self._require_app()
+        options: dict[str, Any] = dict(thread_kwargs or {})
+        if silent:
+            options["disable_notification"] = True
         try:
             html = _tool_hint_to_telegram_blockquote(text) if render_as_blockquote else _markdown_to_telegram_html(text)
             await self._call_with_retry(
@@ -1332,7 +1439,7 @@ class TelegramChannel(BaseChannel):
                 chat_id=chat_id, text=html, parse_mode="HTML",
                 reply_parameters=reply_params,
                 reply_markup=reply_markup,
-                **(thread_kwargs or {}),
+                **options,
             )
         except BadRequest as e:
             self.logger.warning("HTML parse failed, falling back to plain text: {}", e)
@@ -1343,7 +1450,7 @@ class TelegramChannel(BaseChannel):
                     text=text,
                     reply_parameters=reply_params,
                     reply_markup=reply_markup,
-                    **(thread_kwargs or {}),
+                    **options,
                 )
             except Exception:
                 self.logger.exception("Error sending message")
@@ -1361,13 +1468,6 @@ class TelegramChannel(BaseChannel):
         reply_params: ReplyParameters | None,
         thread_kwargs: dict[str, int],
     ) -> None:
-        """Deliver compaction status as one message that is edited in place.
-
-        The started phase posts the notice and remembers its message id; a
-        terminal phase rewrites that same message instead of posting another.
-        If the notice cannot be edited, a fresh message keeps the outcome
-        visible either way.
-        """
         app = self._require_app()
         key = (msg.chat_id, event.compaction_id)
         if event.phase == "started":
@@ -1417,6 +1517,13 @@ class TelegramChannel(BaseChannel):
             return
         meta = metadata or {}
         int_chat_id = int(chat_id)
+        # Tool-only iterations end a stream segment without producing a visible message.
+        if delta.strip() or (stream_end and not resuming and not merge_next):
+            thread_id = meta.get("message_thread_id")
+            if thread_id is None and meta.get("message_id"):
+                with suppress(ValueError, TypeError):
+                    thread_id = self._message_threads.get((chat_id, int(meta["message_id"])))
+            await self._flush_tool_hints((int_chat_id, thread_id))
 
         if stream_end and merge_next:
             if not delta:
@@ -1610,12 +1717,6 @@ class TelegramChannel(BaseChannel):
         buf: "_StreamBuf",
         thread_kwargs: dict[str, int],
     ) -> None:
-        """Persist full chunks and continue streaming into a new draft tail.
-
-        Rich chunks use the 32,768-character limit and preserve raw Markdown.
-        If Telegram rejects rich formatting, the same buffer is flushed through
-        the established HTML/plain path without losing stream state.
-        """
         if buf.draft_id is not None:
             if not self._rich_streaming_enabled():
                 await self._start_legacy_stream(chat_id, buf, thread_kwargs)
@@ -1648,7 +1749,6 @@ class TelegramChannel(BaseChannel):
         buf: "_StreamBuf",
         thread_kwargs: dict[str, int],
     ) -> None:
-        """Legacy HTML/plain overflow path used when rich messaging is absent."""
         chunks = _split_telegram_markdown_html_chunks(buf.text, TELEGRAM_HTML_MAX_LEN)
         if len(chunks) <= 1:
             return
@@ -1703,7 +1803,6 @@ class TelegramChannel(BaseChannel):
         buf.text = markdown_tail
 
     async def _on_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """Handle /start command."""
         if not update.message or not update.effective_user:
             return
 
@@ -1713,13 +1812,10 @@ class TelegramChannel(BaseChannel):
             await self._send_pairing_code_if_private(sender_id, update.message, user)
             return
         await update.message.reply_text(
-            f"👋 Hi {user.first_name}! I'm nanobot.\n\n"
-            "Send me a message and I'll respond!\n"
-            "Type /help to see available commands."
+            command_text("native.welcome", self._ui_locale(user), name=user.first_name)
         )
 
     async def _on_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """Handle /help command for allowed users only."""
         if not update.message or not update.effective_user:
             return
         user = update.effective_user
@@ -1727,7 +1823,11 @@ class TelegramChannel(BaseChannel):
         if not self.is_allowed(sender_id):
             await self._send_pairing_code_if_private(sender_id, update.message, user)
             return
-        await update.message.reply_text(_telegram_command_text(build_help_text()))
+        help_text = build_help_text(locale=self._ui_locale(user))
+        await update.message.reply_text(_telegram_command_text(help_text))
+
+    def _ui_locale(self, user: User) -> str | None:
+        return self.config.language or getattr(user, "language_code", None)
 
     @staticmethod
     def _sender_id(user: User) -> str:
@@ -1756,33 +1856,56 @@ class TelegramChannel(BaseChannel):
             return None
         return f"telegram:{message.chat_id}:topic:{message_thread_id}"
 
-    @staticmethod
-    def _build_message_metadata(message: Message, user: User) -> dict[str, Any]:
+    def _build_message_metadata(self, message: Message, user: User) -> dict[str, Any]:
         """Build common Telegram inbound metadata payload."""
-        reply_to = getattr(message, "reply_to_message", None)
+        reply_to = getattr(message, "reply_to_message", None) or getattr(
+            message, "external_reply", None
+        )
+        locale = self._ui_locale(user)
         return {
             "message_id": message.message_id,
             "user_id": user.id,
             "username": user.username,
+            **({"locale": locale} if isinstance(locale, str) else {}),
             "first_name": user.first_name,
             "is_group": message.chat.type != "private",
             "message_thread_id": getattr(message, "message_thread_id", None),
             "is_forum": bool(getattr(message.chat, "is_forum", False)),
-            "reply_to_message_id": getattr(reply_to, "message_id", None) if reply_to else None,
+            "reply_to_message_id": getattr(reply_to, "message_id", None),
         }
 
     async def _extract_reply_context(self, message: Message) -> str | None:
-        """Extract text from the message being replied to, if any."""
+        quote = getattr(message, "quote", None)
         reply = getattr(message, "reply_to_message", None)
-        if not reply:
+        external = getattr(message, "external_reply", None)
+        if quote:
+            self.logger.debug("Telegram reply context: quote")
+            # PTB 22.x keeps both rich quote selections and rich messages in api_kwargs.
+            text = quote.text or "\n".join(
+                map(_rich_quote_text, quote.api_kwargs.get("rich_texts", []))
+            )
+        elif reply:
+            self.logger.debug("Telegram reply context: reply_to_message")
+            text = getattr(reply, "text", None) or getattr(reply, "caption", None) or ""
+            if not text and isinstance(reply, Message):
+                text = _rich_quote_text(reply.api_kwargs.get("rich_message", {}))
+        elif external:
+            self.logger.debug("Telegram reply context: external_reply")
+            text = ""
+        else:
             return None
-        text = getattr(reply, "text", None) or getattr(reply, "caption", None) or ""
         if len(text) > TELEGRAM_REPLY_CONTEXT_MAX_LEN:
             text = text[:TELEGRAM_REPLY_CONTEXT_MAX_LEN] + "..."
 
+        if external and not reply:
+            source = _external_reply_source(external)
+            label = f"external message from {source}" if source else "external message"
+            return f"[Reply to {label}: {text}]" if text else f"[Reply to {label}]"
         if not text:
-            return None
+            return "[Quoted message]" if quote else None
 
+        if not reply:
+            return f"[Reply to: {text}]"
         bot_id, _ = await self._ensure_bot_identity()
         reply_user = getattr(reply, "from_user", None)
 
@@ -1798,7 +1921,6 @@ class TelegramChannel(BaseChannel):
     async def _download_message_media(
         self, msg: Message, *, add_failure_content: bool = False
     ) -> tuple[list[str], list[str]]:
-        """Download media from a message (current or reply). Returns (media_paths, content_parts)."""
         media_file = None
         media_type = None
         if getattr(msg, "photo", None):
@@ -1850,7 +1972,6 @@ class TelegramChannel(BaseChannel):
             return [], []
 
     async def _ensure_bot_identity(self) -> tuple[int | None, str | None]:
-        """Load bot identity once and reuse it for mention/reply checks."""
         if self._bot_user_id is not None or self._bot_username is not None:
             return self._bot_user_id, self._bot_username
         if not self._app:
@@ -1887,7 +2008,6 @@ class TelegramChannel(BaseChannel):
         return handle in text.lower()
 
     async def _is_group_message_for_bot(self, message: Message) -> bool:
-        """Allow group messages when policy is open, @mentioned, or replying to the bot."""
         if message.chat.type == "private" or self.config.group_policy == "open":
             return True
 
@@ -1914,7 +2034,6 @@ class TelegramChannel(BaseChannel):
         return bool(bot_id and reply_user and reply_user.id == bot_id)
 
     def _remember_thread_context(self, message: Message) -> None:
-        """Cache Telegram thread context by chat/message id for follow-up replies."""
         message_thread_id = getattr(message, "message_thread_id", None)
         if message_thread_id is None:
             return
@@ -1942,7 +2061,6 @@ class TelegramChannel(BaseChannel):
         kind: Literal["command", "message"],
         update: Update,
     ) -> None:
-        """Stage a Telegram update behind a short per-session reorder window."""
         message = update.message
         if message is None:
             return
@@ -1960,7 +2078,6 @@ class TelegramChannel(BaseChannel):
             )
 
     async def _drain_ordered_updates(self, key: str) -> None:
-        """Drain one Telegram session buffer in stable message order."""
         try:
             while self._running:
                 await asyncio.sleep(0.2)
@@ -1992,7 +2109,6 @@ class TelegramChannel(BaseChannel):
                 self._inbound_workers.pop(key, None)
 
     async def _forward_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """Forward slash commands to the bus for unified handling in AgentLoop."""
         if not update.message or not update.effective_user:
             return
         if not self._running:
@@ -2001,7 +2117,6 @@ class TelegramChannel(BaseChannel):
         self._enqueue_ordered_update(kind="command", update=update)
 
     async def _process_forward_command(self, update: Update) -> None:
-        """Process a queued slash command."""
         message = update.message
         user = update.effective_user
         if message is None or user is None:
@@ -2012,7 +2127,6 @@ class TelegramChannel(BaseChannel):
             return
         self._remember_thread_context(message)
 
-        # Strip @bot_username suffix if present
         content = message.text or ""
         if content.startswith("/"):
             command = content.split(maxsplit=1)[0]
@@ -2028,8 +2142,63 @@ class TelegramChannel(BaseChannel):
             is_dm=message.chat.type == "private",
         )
 
+    async def _on_topic_update(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        message = update.message
+        if not message or message.chat.type != "private" or not self.config.auto_topic_title:
+            return
+        created = message.forum_topic_created
+        thread_id = message.message_thread_id or (message.message_id if created else None)
+        if thread_id is None:
+            return
+        key = (str(message.chat_id), thread_id)
+        if created and created.is_name_implicit:
+            user = update.effective_user
+            if user and self.is_allowed(self._sender_id(user)):
+                if len(self._pending_topics) >= _PENDING_TOPICS_MAX:
+                    self._pending_topics.pop(next(iter(self._pending_topics)))
+                self._pending_topics.setdefault(key, None)
+        else:
+            # An edit or closure wins even while the title request is in flight.
+            self._pending_topics.pop(key, None)
+            if task := self._title_tasks.pop(key, None):
+                task.cancel()
+
+    async def _on_turn_completed(self, event: TurnCompleted) -> None:
+        ctx = event.context
+        if ctx.channel != self.name:
+            return
+        if self.config.coalesce_tool_hints:
+            # Queue behind any hints not yet consumed by the outbound dispatcher.
+            await self.bus.publish_event(TurnEndEvent(), channel=self.name, chat_id=ctx.chat_id, metadata=ctx.metadata)
+        thread_id = ctx.metadata.get("message_thread_id")
+        if not self.config.auto_topic_title or not isinstance(thread_id, int):
+            return
+        key = (ctx.chat_id, thread_id)
+        first = self._pending_topics.get(key)
+        if not first or str(first[0]) != str(ctx.metadata.get("message_id")):
+            return
+        self._pending_topics.pop(key)
+        _, text = first
+        runtime = event.runtime
+        if runtime is None or event.outcome != "completed":
+            return
+
+        async def name_topic() -> None:
+            try:
+                title = await generate_topic_title(
+                    text, self.config.auto_topic_title_max_chars, provider=runtime.provider, model=runtime.model,
+                )
+                if title and self._app and self._title_tasks.get(key) is asyncio.current_task():
+                    await self._app.bot.edit_forum_topic(chat_id=int(ctx.chat_id), message_thread_id=thread_id, name=title)
+            except Exception as exc:
+                self.logger.warning("Failed to name Telegram topic ({})", type(exc).__name__)
+            finally:
+                if self._title_tasks.get(key) is asyncio.current_task():
+                    self._title_tasks.pop(key)
+
+        self._title_tasks[key] = asyncio.create_task(name_topic())
+
     async def _on_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """Handle incoming messages (text, photos, voice, documents)."""
         if not update.message or not update.effective_user:
             return
         if not self._running:
@@ -2038,7 +2207,6 @@ class TelegramChannel(BaseChannel):
         self._enqueue_ordered_update(kind="message", update=update)
 
     async def _process_message_update(self, update: Update) -> None:
-        """Process a queued Telegram message update."""
 
         message = update.message
         user = update.effective_user
@@ -2054,23 +2222,19 @@ class TelegramChannel(BaseChannel):
         if not await self._is_group_message_for_bot(message):
             return
 
-        # Build content from text and/or media
         content_parts: list[str] = []
         media_paths: list[str] = []
 
-        # Text content
         if message.text:
             content_parts.append(message.text)
         if message.caption:
             content_parts.append(message.caption)
 
-        # Location content
         if message.location:
             lat = message.location.latitude
             lon = message.location.longitude
             content_parts.append(f"[location: {lat}, {lon}]")
 
-        # Download current message media
         current_media_paths, current_media_parts = await self._download_message_media(
             message, add_failure_content=True
         )
@@ -2079,26 +2243,32 @@ class TelegramChannel(BaseChannel):
         if current_media_paths:
             self.logger.debug("Downloaded message media to {}", current_media_paths[0])
 
-        # Reply context: text and/or media from the replied-to message
+        reply_ctx = await self._extract_reply_context(message)
         reply = getattr(message, "reply_to_message", None)
         if reply is not None:
-            reply_ctx = await self._extract_reply_context(message)
             reply_media, reply_media_parts = await self._download_message_media(reply)
             if reply_media:
                 media_paths = reply_media + media_paths
                 self.logger.debug("Attached replied-to media: {}", reply_media[0])
-            tag = reply_ctx or (f"[Reply to: {reply_media_parts[0]}]" if reply_media_parts else None)
-            if tag:
-                content_parts.insert(0, tag)
+            if not reply_ctx and reply_media_parts:
+                reply_ctx = f"[Reply to: {reply_media_parts[0]}]"
+        if reply_ctx:
+            content_parts.insert(0, reply_ctx)
         content = "\n".join(content_parts) if content_parts else "[empty message]"
 
-        self.logger.debug("message from {}: {}...", sender_id, content[:50])
+        self.logger.debug("message from {}", sender_id)
 
         str_chat_id = str(chat_id)
         metadata = self._build_message_metadata(message, user)
         session_key = self._derive_topic_session_key(message)
 
-        # Telegram media groups: buffer briefly, forward as one aggregated turn.
+        if self.config.auto_topic_title and message.chat.type == "private" and message.message_thread_id:
+            topic_key = (str_chat_id, message.message_thread_id)
+            if topic_key in self._pending_topics and self._pending_topics[topic_key] is None:
+                # Do not forward quoted messages, attachment paths or other context to the title model.
+                if text := (message.text or message.caption or "").strip():
+                    self._pending_topics[topic_key] = (message.message_id, text)
+
         if media_group_id := getattr(message, "media_group_id", None):
             key = f"{str_chat_id}:{media_group_id}"
             if key not in self._media_group_buffers:
@@ -2118,11 +2288,9 @@ class TelegramChannel(BaseChannel):
                 self._media_group_tasks[key] = asyncio.create_task(self._flush_media_group(key))
             return
 
-        # Start typing indicator before processing
         self._start_typing(str_chat_id)
         await self._add_reaction(str_chat_id, message.message_id, self.config.react_emoji)
 
-        # Forward to the message bus
         await self._handle_message(
             sender_id=sender_id,
             chat_id=str_chat_id,
@@ -2133,7 +2301,6 @@ class TelegramChannel(BaseChannel):
         )
 
     async def _flush_media_group(self, key: str) -> None:
-        """Wait briefly, then forward buffered media-group as one turn."""
         try:
             await asyncio.sleep(0.6)
             if not (buf := self._media_group_buffers.pop(key, None)):
@@ -2149,19 +2316,15 @@ class TelegramChannel(BaseChannel):
             self._media_group_tasks.pop(key, None)
 
     def _start_typing(self, chat_id: str) -> None:
-        """Start sending 'typing...' indicator for a chat."""
-        # Cancel any existing typing task for this chat
         self._stop_typing(chat_id)
         self._typing_tasks[chat_id] = asyncio.create_task(self._typing_loop(chat_id))
 
     def _stop_typing(self, chat_id: str) -> None:
-        """Stop the typing indicator for a chat."""
         task = self._typing_tasks.pop(chat_id, None)
         if task and not task.done():
             task.cancel()
 
     async def _add_reaction(self, chat_id: str, message_id: int, emoji: str) -> None:
-        """Add emoji reaction to a message (best-effort, non-blocking)."""
         if not self._app or not emoji:
             return
         try:
@@ -2174,7 +2337,6 @@ class TelegramChannel(BaseChannel):
             self.logger.debug("reaction failed: {}", e)
 
     async def _remove_reaction(self, chat_id: str, message_id: int) -> None:
-        """Remove emoji reaction from a message (best-effort, non-blocking)."""
         if not self._app:
             return
         try:
@@ -2187,7 +2349,6 @@ class TelegramChannel(BaseChannel):
             self.logger.debug("reaction removal failed: {}", e)
 
     async def _typing_loop(self, chat_id: str) -> None:
-        """Repeatedly send 'typing' action until cancelled."""
         try:
             with suppress(asyncio.CancelledError):
                 while self._app:
@@ -2213,7 +2374,6 @@ class TelegramChannel(BaseChannel):
         return exc.__class__.__name__
 
     def _on_polling_error(self, exc: Exception) -> None:
-        """Keep long-polling network failures to a single readable line."""
         summary = self._format_telegram_error(exc)
         if isinstance(exc, (NetworkError, TimedOut)):
             self.logger.warning("polling network issue: {}", summary)
@@ -2221,7 +2381,6 @@ class TelegramChannel(BaseChannel):
             self.logger.error("polling error: {}", summary)
 
     async def _on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """Log polling / handler errors instead of silently swallowing them."""
         summary = self._format_telegram_error(context.error)
 
         if isinstance(context.error, (NetworkError, TimedOut)):
@@ -2235,7 +2394,6 @@ class TelegramChannel(BaseChannel):
         mime_type: str | None,
         filename: str | None = None,
     ) -> str:
-        """Get file extension based on media type or original filename."""
         if mime_type:
             ext_map = {
                 "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif",
@@ -2257,7 +2415,6 @@ class TelegramChannel(BaseChannel):
         return ""
 
     def _build_keyboard(self, buttons: list[list[str]]) -> InlineKeyboardMarkup | None:
-        """Build inline keyboard markup if inline_keyboards is enabled."""
         if not buttons or not self.config.inline_keyboards:
             return None
         keyboard = [
@@ -2280,7 +2437,6 @@ class TelegramChannel(BaseChannel):
         return "\n".join(" ".join(f"[{label}]" for label in row) for row in buttons if row)
 
     async def _on_callback_query(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """Handle inline keyboard button clicks (callback queries)."""
         if not update.callback_query or not update.effective_user:
             return
         query = update.callback_query
@@ -2307,6 +2463,7 @@ class TelegramChannel(BaseChannel):
             metadata={
                 "callback_query_id": query.id,
                 "button_label": button_label,
+                **({"locale": self.config.language} if self.config.language else {}),
                 "user_id": user.id,
                 "username": user.username,
                 "first_name": user.first_name,

@@ -1,5 +1,3 @@
-"""Connection-local continuation for the Responses WebSocket protocol."""
-
 # pyright: reportPrivateUsage=false
 
 from __future__ import annotations
@@ -18,8 +16,12 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus, ProxyError
 from websockets.protocol import State
 
-from nanobot.providers.base import LLMProvider, LLMResponse, resolve_stream_idle_timeout_s
+from nanobot.providers.base import LLMProvider, LLMResponse
 from nanobot.providers.openai_responses.backend import ResponsesBackend
+from nanobot.providers.openai_responses.errors import (
+    COMPACTION_FEATURES,
+    is_unsupported_feature_error,
+)
 from nanobot.providers.openai_responses.parsing import ResponsesStreamCapture
 
 _TRANSPORT_FAILURE_LIMIT = 3
@@ -79,20 +81,19 @@ class ResponsesWebSocketError(RuntimeError):
             error_type=self.error_type,
             error_code=self.error_code,
         )
-        if self.status_code == 429:
-            self.should_retry = LLMProvider._is_retryable_429_response(error_response)
-        elif self.status_code is None:
+        if self.status_code is None:
             self.should_retry = LLMProvider.is_transient_response(error_response)
         else:
-            self.should_retry = self.status_code in {408, 409} or self.status_code >= 500
+            self.should_retry = LLMProvider.retryable_http_status(
+                self.status_code, self.error_type, self.error_code, error_response.content,
+            )
         self.should_retry |= self.error_code in {"previous_response_not_found", "websocket_connection_limit_reached"}
         self.request_id = (
             _error_token(cast(dict[str, Any], raw_headers).get("x-request-id"))
             if isinstance(raw_headers, dict) else None
         )
-        self.compaction_unsupported = self.status_code in {400, 404, 422} and any(
-            marker in str(message).lower()
-            for marker in ("context_management", "compact_threshold", "compaction_trigger")
+        self.compaction_unsupported = is_unsupported_feature_error(
+            self.status_code, fields, COMPACTION_FEATURES,
         )
         super().__init__(
             f"HTTP {self.status_code}: Responses WebSocket request failed"
@@ -134,6 +135,7 @@ class ResponsesWebSocketSession:
         provider: str,
         verify: ssl.SSLContext,
         proxy: str | None,
+        timeout_s: float,
         on_content_delta: Callable[[str], Awaitable[None]] | None = None,
         on_thinking_delta: Callable[[str], Awaitable[None]] | None = None,
         on_tool_call_delta: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
@@ -232,7 +234,7 @@ class ResponsesWebSocketSession:
                     try:
                         await self._connection.send(payload_json)
                         result = await ResponsesBackend.consume(
-                            self._events(self._connection), provider=provider, body=body,
+                            self._events(self._connection, timeout_s), provider=provider, body=body,
                             on_content_delta=on_content_delta,
                             on_tool_call_delta=on_tool_call_delta,
                             on_thinking_delta=on_thinking_delta,
@@ -291,9 +293,11 @@ class ResponsesWebSocketSession:
                 raise
         raise ConnectionError("Responses WebSocket continuation could not be recovered")
 
-    async def _events(self, connection: ClientConnection) -> AsyncIterator[dict[str, Any]]:
+    async def _events(
+        self, connection: ClientConnection, timeout_s: float,
+    ) -> AsyncIterator[dict[str, Any]]:
         while True:
-            data = await asyncio.wait_for(connection.recv(), resolve_stream_idle_timeout_s())
+            data = await asyncio.wait_for(connection.recv(), timeout_s)
             try:
                 raw: object = json.loads(data)
             except ValueError:

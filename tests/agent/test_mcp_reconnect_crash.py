@@ -15,6 +15,7 @@ import asyncio
 import multiprocessing
 import socket
 import time
+from ipaddress import ip_network
 
 import httpx
 import pytest
@@ -137,36 +138,12 @@ def allow_loopback_mcp_urls(monkeypatch: pytest.MonkeyPatch):
         _resolver_lock = asyncio.Lock()
 
     monkeypatch.setattr(mcp_module, "PinnedDNSAsyncTransport", TestPinnedDNSAsyncTransport)
-    monkeypatch.setattr(
-        mcp_module,
-        "validate_url_target",
-        lambda url, *, allow_loopback=False: (True, ""),
-    )
-    monkeypatch.setattr(
-        mcp_module,
-        "resolve_url_target",
-        lambda url, *, allow_loopback=False: (True, "", ("127.0.0.1",)),
-    )
-    monkeypatch.setattr(
-        security_network,
-        "resolve_url_target",
-        lambda url, *, allow_loopback=False: (True, "", ("127.0.0.1",)),
-    )
-    monkeypatch.setattr(
-        mcp_module,
-        "env_proxy_applies_to_url",
-        lambda url: False,
-    )
-    monkeypatch.setattr(
-        mcp_module,
-        "httpx_env_proxy_mounts",
-        lambda: {},
-    )
+    monkeypatch.setattr(security_network, "_allowed_networks", [ip_network("127.0.0.1/32")])
+    monkeypatch.setattr(security_network, "getproxies", lambda: {})
 
 
 @pytest.mark.asyncio
 async def test_mcp_reconnect_after_session_timeout(tmp_path, mcp_server_url):
-    """Reconnect to a real MCP server after its idle timeout kills the session."""
     cfg = MCPServerConfig(
         type="streamableHttp",
         url=mcp_server_url,
@@ -184,12 +161,11 @@ async def test_mcp_reconnect_after_session_timeout(tmp_path, mcp_server_url):
     output = await asyncio.create_task(tool.execute(name="first"))
     assert "Hello, first" in output
 
-    # Wait for the server-side idle timeout to terminate the session.
     await asyncio.sleep(_IDLE_TIMEOUT_SECONDS + _IDLE_EXPIRY_GRACE_SECONDS)
 
     output = await asyncio.create_task(tool.execute(name="second"))
     assert "Hello, second" in output
-    assert registry.get("mcp_repro_greet") is not tool  # Recovery must replace the session's wrapper.
+    assert registry.get("mcp_repro_greet") is not tool
 
     await asyncio.create_task(provider.aclose())
 
@@ -200,7 +176,6 @@ async def test_mcp_reconnect_during_shutdown_does_not_crash(
     mcp_server_url,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Simulate the production crash: shutdown while reconnect is in flight."""
     cfg = MCPServerConfig(
         type="streamableHttp",
         url=mcp_server_url,
