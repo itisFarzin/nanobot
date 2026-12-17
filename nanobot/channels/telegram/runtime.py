@@ -1036,11 +1036,13 @@ class TelegramChannel(BaseChannel):
         thread_kwargs: dict[str, int],
     ) -> bool:
         app = self._require_app()
+        # Telegram rejects message_thread_id on rich drafts in forum topics
+        # (Textdraft_peer_invalid); drafts are previews only, while persisted
+        # rich messages still carry the thread id via thread_kwargs.
         payload: dict[str, Any] = {
             "chat_id": chat_id,
             "draft_id": draft_id,
             "rich_message": self._rich_message_payload(content),
-            **thread_kwargs,
         }
         try:
             await self._call_with_retry(
@@ -1128,8 +1130,10 @@ class TelegramChannel(BaseChannel):
         app = self._require_app()
         # Consume once: only the first persisted message of a streamed
         # answer is a quoted reply to the user's message.
+        # Keep buf.reply_parameters set: the stream-end rich final persist
+        # needs it to quote the user's message. Legacy chunks below consume
+        # the local copy exactly once.
         reply_parameters = buf.reply_parameters
-        buf.reply_parameters = None
         chunks = _split_telegram_markdown_html_chunks(buf.text, TELEGRAM_HTML_MAX_LEN)
         for index, (markdown, _) in enumerate(chunks[:-1]):
             await self._send_text(
@@ -1469,8 +1473,28 @@ class TelegramChannel(BaseChannel):
                 self._stream_bufs.pop(chat_id, None)
                 return
 
-            # Group chats and streams that rejected drafts keep the established
-            # HTML/plain finalization path. Native rich drafts are private-only.
+            # Streams that never got a rich draft (groups, or draft-rejected
+            # streams) keep a legacy preview message; replace it with a rich
+            # persisted message when rich is available so group answers get
+            # native rendering too. Single-chunk only: on failure the legacy
+            # preview below remains the final message, unduplicated.
+            if self._rich_streaming_enabled():
+                rich_chunks = _split_telegram_markdown(raw_text, TELEGRAM_RICH_MAX_LEN)
+                if len(rich_chunks) == 1 and await self._try_send_stream_rich(
+                    int_chat_id, rich_chunks[0], thread_kwargs,
+                    reply_params=buf.reply_parameters,
+                ):
+                    if buf.message_id is not None:
+                        try:
+                            await app.bot.delete_message(
+                                chat_id=int_chat_id, message_id=buf.message_id,
+                            )
+                        except Exception:
+                            pass
+                    self._stream_bufs.pop(chat_id, None)
+                    return
+
+            # Legacy fallback: HTML/plain finalization of the preview message.
             html_chunks = _split_telegram_markdown_html(raw_text, TELEGRAM_HTML_MAX_LEN)
             primary_html = html_chunks[0]
             extra_html_chunks = html_chunks[1:]

@@ -976,7 +976,6 @@ async def test_send_delta_rich_draft_lifecycle_and_rate_limit() -> None:
     assert calls[0].kwargs["api_kwargs"] == {
         "chat_id": 123,
         "draft_id": draft_id,
-        "message_thread_id": 42,
         "rich_message": {"markdown": "# head"},
     }
     assert calls[1].kwargs["api_kwargs"]["draft_id"] == draft_id
@@ -1033,6 +1032,24 @@ async def test_send_delta_rich_draft_lifecycle_and_rate_limit() -> None:
 
 
 @pytest.mark.asyncio
+async def test_rich_draft_payload_omits_thread_id() -> None:
+    # Telegram rejects sendRichMessageDraft with message_thread_id in forum
+    # topics (Textdraft_peer_invalid), so draft payloads must never carry it;
+    # persisted rich messages still carry the thread id (covered above).
+    channel = _make_channel(rich_messages=True)
+    channel._app.bot.do_api_request = AsyncMock(return_value=True)
+
+    ok = await channel._try_send_rich_draft(123, 17, "# head", {"message_thread_id": 42})
+
+    assert ok is True
+    assert channel._app.bot.do_api_request.call_args.kwargs["api_kwargs"] == {
+        "chat_id": 123,
+        "draft_id": 17,
+        "rich_message": {"markdown": "# head"},
+    }
+
+
+@pytest.mark.asyncio
 async def test_send_delta_rich_fallbacks_and_group_handling() -> None:
     from telegram.error import BadRequest
 
@@ -1064,22 +1081,22 @@ async def test_send_delta_rich_fallbacks_and_group_handling() -> None:
     assert channel._stream_bufs["123"].message_id == 1
     assert channel._stream_bufs["123"].draft_id is None
 
-    # Group chats bypass rich drafts and use legacy preview + HTML finalization.
+    # Group chats skip rich drafts (private-only), but stream-end persists the
+    # final answer via sendRichMessage and deletes the legacy preview.
     channel = _make_channel(rich_messages=True)
     channel._app.bot.do_api_request = AsyncMock(return_value=True)
+    channel._app.bot.delete_message = AsyncMock()
     channel._app.bot.edit_message_text = AsyncMock()
     metadata = {"is_group": True}
     await channel.send_delta("-100123", "**hello**", metadata, stream_id="s:0")
     await channel.send_delta("-100123", "", metadata, stream_id="s:0", stream_end=True)
 
-    channel._app.bot.do_api_request.assert_not_awaited()
-    assert channel._app.bot.sent_messages[0]["text"] == "hello"
-    channel._app.bot.edit_message_text.assert_awaited_once_with(
-        chat_id=-100123,
-        message_id=1,
-        text="<b>hello</b>",
-        parse_mode="HTML",
-    )
+    channel._app.bot.do_api_request.assert_awaited_once()
+    rich_call = channel._app.bot.do_api_request.call_args
+    assert rich_call.args[0] == "sendRichMessage"
+    assert rich_call.kwargs["api_kwargs"]["rich_message"] == {"markdown": "**hello**"}
+    channel._app.bot.delete_message.assert_awaited_once_with(chat_id=-100123, message_id=1)
+    channel._app.bot.edit_message_text.assert_not_awaited()
     assert "-100123" not in channel._stream_bufs
 
 
@@ -1123,7 +1140,8 @@ async def test_rich_stream_overflow_limits_and_reanchoring() -> None:
     tail = calls[1].kwargs["api_kwargs"]["rich_message"]["markdown"]
     assert len(first) <= TELEGRAM_RICH_MAX_LEN
     assert len(tail) <= TELEGRAM_RICH_MAX_LEN
-    assert calls[1].kwargs["api_kwargs"]["message_thread_id"] == 42
+    assert calls[0].kwargs["api_kwargs"]["message_thread_id"] == 42
+    assert "message_thread_id" not in calls[1].kwargs["api_kwargs"]
     assert channel._stream_bufs["123"].message_id is None
     assert channel._stream_bufs["123"].draft_id not in (None, 0, 17)
     assert channel._stream_bufs["123"].text == tail
@@ -1679,7 +1697,7 @@ async def test_group_policy_mention_and_open_routing() -> None:
             handled.append(kwargs)
 
         channel._handle_message = capture_handle
-        channel._start_typing = lambda _chat_id: None
+        channel._start_typing = lambda _chat_id, _thread_id=None: None
         return channel, handled
 
     # Mention policy ignores unmentioned group messages after fetching bot identity.
@@ -1730,7 +1748,7 @@ async def test_on_message_location_formatting() -> None:
         handled.append(kwargs)
 
     channel._handle_message = capture_handle
-    channel._start_typing = lambda _chat_id: None
+    channel._start_typing = lambda _chat_id, _thread_id=None: None
 
     await channel._on_message(
         _make_telegram_update(location=SimpleNamespace(latitude=48.8566, longitude=2.3522)),
@@ -1801,7 +1819,7 @@ async def test_extract_reply_context_variants() -> None:
     assert len(result) == len("[Reply to: ]") + TELEGRAM_REPLY_CONTEXT_MAX_LEN + len("...")
 
     # The bus receives the incoming message's ID, not the quoted message's ID.
-    channel._start_typing = lambda _chat_id: None
+    channel._start_typing = lambda _chat_id, _thread_id=None: None
     reply = SimpleNamespace(text="Hello", message_id=2, from_user=SimpleNamespace(id=1))
     await channel._on_message(
         _make_telegram_update(text="translate this", reply_to_message=reply), None
@@ -1920,7 +1938,7 @@ async def test_on_message_reply_to_media_attachments_and_fallback(
             handled.append(kwargs)
 
         channel._handle_message = capture_handle
-        channel._start_typing = lambda _chat_id: None
+        channel._start_typing = lambda _chat_id, _thread_id=None: None
 
         update = _make_telegram_update(
             text="what is the image?", reply_to_message=_photo_reply("reply_photo_fid")
@@ -1941,7 +1959,7 @@ async def test_on_message_reply_to_media_attachments_and_fallback(
         handled.append(kwargs)
 
     channel._handle_message = capture_fallback
-    channel._start_typing = lambda _chat_id: None
+    channel._start_typing = lambda _chat_id, _thread_id=None: None
     update = _make_telegram_update(text="what is this?", reply_to_message=_photo_reply("x"))
     await channel._on_message(update, None)
     assert len(handled) == 1
@@ -1968,7 +1986,7 @@ async def test_on_message_reply_to_media_attachments_and_fallback(
             handled.append(kwargs)
 
         channel._handle_message = capture_captioned
-        channel._start_typing = lambda _chat_id: None
+        channel._start_typing = lambda _chat_id, _thread_id=None: None
         update = _make_telegram_update(
             text="what breed is this?",
             reply_to_message=_photo_reply("cat_fid", caption="A cute cat"),
@@ -2223,7 +2241,7 @@ async def test_unauthorized_private_user_pairing_across_entry_points(monkeypatch
     # _on_message pairs before typing, reaction, or media download side effects.
     channel = _make_channel(allow_from=["999"], group_policy="open")
     started_typing: list[str] = []
-    channel._start_typing = lambda chat_id: started_typing.append(chat_id)
+    channel._start_typing = lambda chat_id, _thread_id=None: started_typing.append(chat_id)
     channel._add_reaction = AsyncMock(return_value=None)
     channel._download_message_media = AsyncMock(return_value=([], []))
     await channel._on_message(_make_telegram_update(text="hello", chat_type="private"), None)
@@ -2454,7 +2472,7 @@ async def test_callback_query_authorization_and_inaccessible_message() -> None:
     # InaccessibleMessage still answers callback and routes chat_id to _handle_message.
     channel = _make_channel(ready=False, inline_keyboards=True)
     channel._handle_message = AsyncMock()
-    channel._start_typing = lambda _chat_id: None
+    channel._start_typing = lambda _chat_id, _thread_id=None: None
     inaccessible_query = SimpleNamespace(
         id="cb_inaccessible",
         data="Yes",
